@@ -1,4 +1,4 @@
--- Panel 3.0 | Roblox client UI
+-- Panel 3.1 | Roblox client UI
 -- Place this ModuleScript in ReplicatedStorage. Require it from a LocalScript.
 -- No external assets, network calls, or UI created on require.
 --[[
@@ -10,7 +10,9 @@
     tab:CreateSegmented({Name = "Quality", Options = {"Low", "Medium", "High"}})
     window:BuildSettingsTab()
 
-    Right Shift toggles the window. Ctrl+F searches the selected tab.
+    X folds the window into a top-center pill, then an icon. Tap either to open.
+    Use ReopenIcon in CreateWindow to customize the launcher, or ReducedMotion=true
+    for instant transitions. Right Shift toggles the window. Ctrl+F searches this tab.
     switch:Set(true, true) suppresses callbacks. Use :Get(), :Reset(), :Lock(),
     :Unlock(), :SetVisible(bool), :OnChanged(fn), or :Destroy() on value controls.
     Flags are shared by this module; use unique names. Session profiles live in memory.
@@ -37,7 +39,7 @@ local key = Enum.KeyCode
 local mouse = Enum.UserInputType.MouseButton1
 local touch = Enum.UserInputType.Touch
 local Panel = {
-	Version = "3.0.0",
+	Version = "3.1.0",
 	Font = regular,
 	Flags = {},
 	ConfigFolder = "Panel",
@@ -711,6 +713,186 @@ Panel.Util = {
 	end,
 }
 
+-- A single reversible timeline for the window and its launcher. The fitted size,
+-- user scale and drag position stay independent of the temporary visual scale.
+local OPEN_TIME, CLOSE_TIME = 0.39, 0.34
+local PILL_TIME, FOLD_TIME = 1.2, 0.25
+local TILE, PILL = 50, 202
+local islandBlack = C("090a0c")
+local function smooth(v)
+	v = math.clamp(v, 0, 1)
+	return v * v * (3 - 2 * v)
+end
+local function mix(x, y, t)
+	return x + (y - x) * t
+end
+local function makeLauncher(w, o)
+	local b = hit(w.viewport, "Open script", U(0.5, 0, 0, 37), px(TILE, TILE), 4)
+	w.reopen = b
+	b.AnchorPoint = center
+	b.BackgroundTransparency = 0
+	b.BackgroundColor3 = islandBlack
+	w.shellCorner = new("UICorner", b, { CornerRadius = UDim.new(0, 15) })
+	w.shellStroke = outline(w, b, C("383b40"))
+	local detail = new(
+		"CanvasGroup",
+		b,
+		{ Name = "Island", Size = px(TILE, TILE), AnchorPoint = center, Position = pct(0.5, 0.5) }
+	)
+	w.island = detail
+	local badge = frame(w, detail, "App icon", px(0, 0), px(TILE, TILE), "accent", nil, 4)
+	w.badge = badge
+	w.badgeCorner = new("UICorner", badge, { CornerRadius = UDim.new(0, 15) })
+	local logo = icon(w, badge, o.ReopenIcon or o.Icon or "mark", pct(0.5, 0.5), "onAccent")
+	logo.AnchorPoint = center
+	w.logoScale = new("UIScale", logo)
+	local caption = new(
+		"CanvasGroup",
+		detail,
+		{ Name = "Caption", Size = px(PILL - 52, TILE), Position = px(52, 0), ZIndex = 2 }
+	)
+	w.islandCaption = caption
+	w.reopenLabel = text(w, caption, o.Name or "Panel", px(0, 0), U(1, -43, 1, 0), 15, C("f4f4f5"), semibold)
+	icon(w, caption, "down", U(1, -33, 0.5, -10), C("b9bdc4"))
+	b.Activated:Connect(function()
+		if not w.shown then
+			w:Show()
+		end
+	end)
+	local function hover(on)
+		if w.dead or w.shown or w.progress > 0 or w.reduced then
+			return
+		end
+		w.hovering = on
+		w:_animateWindow()
+	end
+	b.MouseEnter:Connect(function()
+		if Input.MouseEnabled and Input:GetLastInputType() ~= touch then
+			hover(true)
+		end
+	end)
+	b.MouseLeave:Connect(function()
+		hover(false)
+	end)
+end
+function Window:_paintWindow()
+	if self.dead or not self.w or not self.x then
+		return
+	end
+	local t = smooth(self.progress)
+	local s = self.fitScale
+	local iw, ih = self.w * s, (self.mini and 58 or self.h) * s
+	local main, b = self.main, self.reopen
+	local dock = self.canReopen or not self.toggleKey
+	main.Interactable = self.shown and t == 1
+	main.Active = main.Interactable
+	b.Interactable = not self.shown and t < 0.2 and dock
+	b.Active = b.Interactable
+	b.Selectable = b.Interactable
+	if t == 1 then
+		-- Avoid fractional pixels and leave no invisible input catcher at rest.
+		self.scale.Scale = s
+		main.Position = px(self.x, self.y)
+		main.GroupTransparency = 1 - self.opacity
+		self.windowStroke.Transparency = 0
+		main.Visible = true
+		b.Visible = false
+		return
+	end
+	local view = self.viewport.AbsoluteSize
+	local spread = smooth(self.spread)
+	local tileWidth = mix(TILE, math.clamp(view.X - 16, TILE, PILL), spread)
+	local width, height = mix(tileWidth, iw, t), mix(TILE, ih, t)
+	local cx, cy = mix(view.X / 2, self.x + iw / 2, t), mix(12 + TILE / 2, self.y + ih / 2, t)
+	local sizeRatio = math.min(width / iw, height / ih)
+	-- The inexpensive shell does the long travel. Only scale the control tree
+	-- during the final crossfade, with no layout changes or cloned controls.
+	local contentAlpha = smooth((t - 0.225) / 0.75)
+	local shellAlpha = (1 - smooth((t - 0.80) / 0.20)) * mix(1, self.opacity, t)
+	if not dock then
+		shellAlpha *= smooth(t / 0.28)
+	end
+	if self.intro then
+		shellAlpha *= smooth(self.progress / 0.18)
+	end
+	main.Visible = contentAlpha > 0
+	main.GroupTransparency = 1 - self.opacity * contentAlpha
+	self.windowStroke.Transparency = 1 - contentAlpha
+	if main.Visible then
+		self.scale.Scale = math.max(0.001, s * sizeRatio)
+		main.Position = px(cx - iw * sizeRatio / 2, cy - ih * sizeRatio / 2)
+	end
+	b.Visible = dock or t > 0
+	b.Position = px(cx, cy)
+	b.Size = px(width, height)
+	b.BackgroundColor3 = islandBlack:Lerp(self.accent.bg, t)
+	b.BackgroundTransparency = 1 - shellAlpha
+	self.shellStroke.Transparency = 1 - shellAlpha * 0.8
+	self.shellCorner.CornerRadius = UDim.new(0, mix(15 + 10 * spread, 13, t))
+	local details = self.island
+	details.Visible = dock and t < 0.34
+	if details.Visible then
+		details.Size = px(tileWidth, TILE)
+		details.GroupTransparency = 1 - (1 - smooth(t / 0.34)) * shellAlpha
+		local inset = math.round(8 * spread)
+		self.badge.Position = px(inset, inset)
+		self.badge.Size = px(TILE - 2 * inset, TILE - 2 * inset)
+		self.badgeCorner.CornerRadius = UDim.new(0, 15 - 4 * spread)
+		self.logoScale.Scale = 1.24 - 0.24 * spread
+		self.islandCaption.Size = px(math.max(1, tileWidth - 52), TILE)
+		self.islandCaption.GroupTransparency = 1 - smooth((spread - 0.65) / 0.35)
+		self.islandCaption.Visible = spread > 0.65
+	end
+end
+function Window:_stopMotion()
+	if self.motionConn then
+		self.motionConn:Disconnect()
+		self.motionConn = nil
+	end
+end
+function Window:_animateWindow()
+	if self.dead then
+		return
+	end
+	if self.reduced then
+		self:_stopMotion()
+		self.progress = self.shown and 1 or 0
+		self.spread, self.hold, self.hovering, self.intro = 0, 0, false, false
+	end
+	self:_paintWindow()
+	if self.reduced or self.motionConn then
+		return
+	end
+	self.motionConn = Run.RenderStepped:Connect(function(dt)
+		if self.dead then
+			return
+		end
+		-- Reverse the current motion on rapid toggles instead of scheduling
+		-- competing tweens or delayed visibility changes.
+		local step = math.min(dt, 1 / 18)
+		local settled = false
+		if self.shown then
+			self.progress = math.min(1, self.progress + step / OPEN_TIME)
+			settled = self.progress == 1
+			if settled then
+				self.intro = false
+			end
+		else
+			self.progress = math.max(0, self.progress - step / CLOSE_TIME)
+			local expand = self.hovering or self.hold > 0
+			self.spread = math.clamp(self.spread + (expand and 1 or -1) * step / FOLD_TIME, 0, 1)
+			if self.progress == 0 then
+				self.hold = math.max(0, self.hold - dt)
+				settled = self.hold == 0 and self.spread == (self.hovering and 1 or 0)
+			end
+		end
+		self:_paintWindow()
+		if settled then
+			self:_stopMotion()
+		end
+	end)
+end
+
 -- One pointer capture and one keyboard dispatcher per window, shared by all tabs.
 local function pressed(input)
 	return input.UserInputType == touch or input.UserInputType == mouse
@@ -780,10 +962,13 @@ function Window:SetTitle(title)
 end
 function Window:SetToggleKey(k)
 	self.toggleKey = k
-	self.hint.Text = keyName(k)
+	self:_paintWindow()
 end
 function Window:SetReducedMotion(on)
 	self.reduced = on == true
+	if self.reduced then
+		self:_animateWindow()
+	end
 end
 function Window:SetBlurEnabled(on)
 	self.blurEnabled = on == true
@@ -796,7 +981,7 @@ function Window:SetBlurSamples(v)
 end
 function Window:SetOpacity(a)
 	self.opacity = math.clamp(a, 0.2, 1)
-	self.main.GroupTransparency = 1 - self.opacity
+	self:_paintWindow()
 end
 function Window:_stopDrag()
 	local d = self.drag
@@ -852,11 +1037,11 @@ function Window:_interrupt()
 end
 function Window:_place(x, y)
 	local view = self.viewport.AbsoluteSize
-	local s = self.scale.Scale
+	local s = self.fitScale
 	local h = self.mini and 58 or self.h
 	self.x = math.clamp(math.round(x), 0, math.max(0, view.X - self.w * s))
 	self.y = math.clamp(math.round(y), 0, math.max(0, view.Y - h * s))
-	self.main.Position = px(self.x, self.y)
+	self:_paintWindow()
 end
 function Window:_fit()
 	if self.dead then
@@ -868,9 +1053,9 @@ function Window:_fit()
 	end
 	local bw, bh = math.max(1, view.X - 16), math.max(1, view.Y - 16)
 	local scale = math.min(self.userScale, bw / self.minW, bh / self.minH)
-	self.scale.Scale = math.max(0.01, scale)
-	self.w = math.min(self.width, math.floor(bw / self.scale.Scale + 0.01))
-	self.h = math.min(self.height, math.floor(bh / self.scale.Scale + 0.01))
+	self.fitScale = math.max(0.01, scale)
+	self.w = math.min(self.width, math.floor(bw / self.fitScale + 0.01))
+	self.h = math.min(self.height, math.floor(bh / self.fitScale + 0.01))
 	self.main.Size = px(self.w, self.mini and 58 or self.h)
 	self.small = self.w < 568
 	if not self.small or self.mini then
@@ -941,24 +1126,27 @@ function Window:IsMinimized()
 	return self.mini
 end
 function Window:IsVisible()
-	return not self.dead and self.main.Visible and not self.gated
+	return not self.dead and self.shown and not self.gated
 end
 function Window:Show()
-	if self.dead then
+	if self.dead or self.shown then
 		return
 	end
-	self.main.Visible, self.reopen.Visible = true, false
+	self.shown, self.hovering, self.hold = true, false, 0
 	self:_fit()
+	self:_animateWindow()
 end
 function Window:Hide()
-	if self.dead or self.gated then
+	if self.dead or self.gated or not self.shown then
 		return
 	end
+	self.shown, self.hovering, self.intro = false, false, false
+	self.hold = (self.canReopen or not self.toggleKey) and PILL_TIME or 0
 	self:_interrupt()
-	self.main.Visible, self.reopen.Visible = false, self.canReopen or self.toggleKey == nil
+	self:_animateWindow()
 end
 function Window:Toggle()
-	if self.main.Visible then
+	if self.shown then
 		self:Hide()
 	else
 		self:Show()
@@ -1029,7 +1217,7 @@ function Window:_keyDown(input, processed)
 		end
 		return
 	end
-	if k == key.Escape and self.main.Visible and not self.gated then
+	if k == key.Escape and self.shown and not self.gated then
 		if self.modal then
 			self.modal:Close()
 		elseif self.drawer then
@@ -1127,7 +1315,14 @@ function Window:_inputs()
 		self:_fit()
 	end)
 	local function dragHeader(i)
-		if not pressed(i) or self.gated or self.modal or self.loading then
+		if
+			not self.shown
+			or self.progress < 1
+			or not pressed(i)
+			or self.gated
+			or self.modal
+			or self.loading
+		then
 			return
 		end
 		local start, at = point(i), V(self.x or 0, self.y or 0)
@@ -1141,7 +1336,7 @@ function Window:_inputs()
 	self.handle.InputBegan:Connect(dragHeader)
 	self.brand.InputBegan:Connect(dragHeader)
 	self.resize.InputBegan:Connect(function(i)
-		if not pressed(i) or self.mini or self.modal or self.gated then
+		if not self.shown or self.progress < 1 or not pressed(i) or self.mini or self.modal or self.gated then
 			return
 		end
 		local start, size, scale = point(i), V(self.w, self.h), self.scale.Scale
@@ -1174,13 +1369,8 @@ local function createChrome(w, o)
 	if o.Subtitle then
 		text(w, brand, o.Subtitle, px(46, 30), U(1, -54, 0, 16), 12, "sub")
 	end
-	w.nav = scroller(w, side, "Tabs", px(0, 66), U(1, -1, 1, -118), 4)
+	w.nav = scroller(w, side, "Tabs", px(0, 66), U(1, -1, 1, -76), 4)
 	pad(w.nav, 10, 1, 10, 4)
-	frame(w, side, "Rule", U(0, 14, 1, -49), U(1, -28, 0, 1), "line")
-	text(w, side, "Show / hide", U(0, 18, 1, -49), px(78, 49), 13, "sub")
-	local hint = frame(w, side, "Shortcut", U(1, -81, 1, -36), px(64, 23), "row", 5)
-	outline(w, hint, "border")
-	w.hint = text(w, hint, keyName(w.toggleKey), px(3, 0), U(1, -6, 1, 0), 12, "sub", semibold, middle)
 	w.shade = hit(main, "Dismiss tabs", px(0, 0), full, 8)
 	bg(w, w.shade, black)
 	w.shade.BackgroundTransparency = 0.45
@@ -1248,12 +1438,7 @@ local function createChrome(w, o)
 	outline(w, w.tip)
 	pad(w.tip, 10, 8)
 	w.tipText = wrap(text(w, w.tip, "", px(0, 0), U(1, 0, 0, 0), 13, "text"))
-	w.reopen, w.reopenLabel =
-		button(w, w.viewport, o.Name or "Panel", U(0, 12, 0.5, -18), px(110, 36), "accent", false)
-	w.reopen.Visible = false
-	w.reopen.Activated:Connect(function()
-		w:Show()
-	end)
+	makeLauncher(w, o)
 end
 function Panel:CreateWindow(o)
 	o = o or {}
@@ -1278,7 +1463,7 @@ function Panel:CreateWindow(o)
 	)
 	bg(w, w.main, "bg")
 	corner(w.main, 13)
-	outline(w, w.main, "border")
+	w.windowStroke = outline(w, w.main, "border")
 	w.scale = new("UIScale", w.main)
 	w.initial = o.Size or V(704, 536)
 	local minSize, maxSize = o.MinSize or V(320, 252), o.MaxSize or V(1260, 940)
@@ -1289,6 +1474,8 @@ function Panel:CreateWindow(o)
 	w.canReopen = o.ReopenButton ~= false
 	w.mini, w.drawer, w.searchOpen, w.locked, w.loading, w.gated = false, false, false, false, false, false
 	w.reduced, w.blurEnabled = o.ReducedMotion == true, o.MotionBlur == true
+	w.shown, w.intro, w.hovering = true, true, false
+	w.progress, w.spread, w.hold = 0, 0, 0
 	w:SetBlurStrength(o.BlurStrength or 1)
 	w:SetBlurSamples(o.BlurSamples or 6)
 	w:SetOpacity(o.Opacity or 1)
@@ -1305,6 +1492,7 @@ function Panel:CreateWindow(o)
 		w:SetCustomTheme(o.Theme, false)
 	end
 	w:_start(o)
+	w:_animateWindow()
 	w.viewport.Visible = true
 	task.defer(function()
 		w:_fit()
@@ -1316,6 +1504,7 @@ function Window:_dispose()
 		return
 	end
 	self.dead = true
+	self:_stopMotion()
 	self:_stopDrag()
 	self:_releaseKeys()
 	for _, c in ipairs(self.connections) do
@@ -3118,6 +3307,7 @@ local function floating(o, watermark)
 	else
 		object, label =
 			button(w, layer, base, o.Position or U(0, 16, 0.5, -size / 2), px(size, size), "accent", false)
+		object:FindFirstChildOfClass("UICorner").CornerRadius = UDim.new(0.29, 0)
 		label.TextSize = o.TextSize or 15
 	end
 	local dragging, start, origin, moved
@@ -3328,7 +3518,7 @@ function Tab:AddWindowControls()
 		end,
 	})
 	self:CreateKeybind({
-		Name = "Show or hide",
+		Name = "Window shortcut",
 		CurrentKeybind = w.toggleKey,
 		Flag = "_PanelKey",
 		ChangedCallback = function(k)
