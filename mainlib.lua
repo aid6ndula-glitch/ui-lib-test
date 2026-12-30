@@ -1,4 +1,4 @@
--- Panel 3.1 | Roblox client UI
+-- Panel 3.2 | Roblox client UI
 -- Place this ModuleScript in ReplicatedStorage. Require it from a LocalScript.
 -- No external assets, network calls, or UI created on require.
 --[[
@@ -12,7 +12,8 @@
 
     X folds the window into a top-center pill, then an icon. Tap either to open.
     Use ReopenIcon in CreateWindow to customize the launcher, or ReducedMotion=true
-    for instant transitions. Right Shift toggles the window. Ctrl+F searches this tab.
+    for instant transitions. Right Shift toggles the window. Ctrl+F searches every tab.
+    Set SearchAllTabs = false for local search. Use Escape to clear.
     switch:Set(true, true) suppresses callbacks. Use :Get(), :Reset(), :Lock(),
     :Unlock(), :SetVisible(bool), :OnChanged(fn), or :Destroy() on value controls.
     Flags are shared by this module; use unique names. Session profiles live in memory.
@@ -39,7 +40,7 @@ local key = Enum.KeyCode
 local mouse = Enum.UserInputType.MouseButton1
 local touch = Enum.UserInputType.Touch
 local Panel = {
-	Version = "3.1.0",
+	Version = "3.2.0",
 	Font = regular,
 	Flags = {},
 	ConfigFolder = "Panel",
@@ -713,10 +714,79 @@ Panel.Util = {
 	end,
 }
 
--- A single reversible timeline for the window and its launcher. The fitted size,
--- user scale and drag position stay independent of the temporary visual scale.
-local OPEN_TIME, CLOSE_TIME = 0.39, 0.34
-local PILL_TIME, FOLD_TIME = 1.2, 0.25
+-- Analytic damped springs. Retargeting keeps the current velocity, including
+-- when a click or keystroke reverses an unfinished transition.
+local function springStep(x, velocity, target, speed, damping, dt, tolerance)
+	local offset = x - target
+	local decay = math.exp(-speed * damping * dt)
+	local cosine, sine = 1, dt
+	if damping < 1 then
+		local wd = speed * math.sqrt(1 - damping * damping)
+		cosine, sine = math.cos(wd * dt), math.sin(wd * dt) / wd
+	end
+	local dx = decay * (offset * cosine + (velocity + speed * damping * offset) * sine)
+	local dv = decay * (velocity * cosine - (speed * damping * velocity + speed * speed * offset) * sine)
+	if math.abs(dx) < tolerance and math.abs(dv) < tolerance * speed * 1.5 then
+		return target, 0, true
+	end
+	return target + dx, dv, false
+end
+function Window:_cancelEffect(id)
+	self.effects[id] = nil
+end
+function Window:_finishEffects(apply)
+	if self.fxConn then
+		self.fxConn:Disconnect()
+		self.fxConn = nil
+	end
+	local pending = self.effects
+	self.effects = {}
+	if apply then
+		for _, fx in pairs(pending) do
+			fx.draw(fx.goal, true)
+		end
+	end
+end
+-- One short-lived driver handles all navigation, focus and disclosure effects.
+function Window:_ease(id, from, to, rate, draw, snap, damping)
+	if self.dead then
+		return
+	end
+	local current = self.effects[id]
+	if self.reduced or snap or (not self.shown and id ~= "touch") or (not current and from == to) then
+		self.effects[id] = nil
+		draw(to, true)
+		return
+	end
+	local fx = current or { x = from, v = 0 }
+	fx.goal, fx.rate, fx.draw, fx.damping = to, rate, draw, damping or 1
+	fx.tol = math.max(0.001, math.min(0.075, math.abs(to - fx.x) * 0.001))
+	self.effects[id] = fx
+	draw(fx.x, false)
+	if self.fxConn then
+		return
+	end
+	self.fxConn = Run.RenderStepped:Connect(function(dt)
+		if self.dead then
+			return
+		end
+		for token, job in pairs(self.effects) do
+			local x, v, done = springStep(job.x, job.v, job.goal, job.rate, job.damping, dt, job.tol)
+			job.x, job.v = x, v
+			if done then
+				self.effects[token] = nil
+			end
+			job.draw(x, done)
+		end
+		if not next(self.effects) and self.fxConn then
+			self.fxConn:Disconnect()
+			self.fxConn = nil
+		end
+	end)
+end
+
+-- Separate spring channels for the panel, the elastic island and the touch response.
+local PILL_TIME = 1.2
 local TILE, PILL = 50, 202
 local islandBlack = C("090a0c")
 local function smooth(v)
@@ -734,6 +804,25 @@ local function makeLauncher(w, o)
 	b.BackgroundColor3 = islandBlack
 	w.shellCorner = new("UICorner", b, { CornerRadius = UDim.new(0, 15) })
 	w.shellStroke = outline(w, b, C("383b40"))
+	w.pressScale = new("UIScale", b)
+	local function press(down)
+		if w.dead then
+			return
+		end
+		w:_ease("touch", w.pressScale.Scale, down and 0.935 or 1, down and 46 or 32, function(x)
+			w.pressScale.Scale = x
+		end, nil, down and 1 or 0.73)
+	end
+	b.InputBegan:Connect(function(i)
+		if not w.shown and (i.UserInputType == mouse or i.UserInputType == touch) then
+			press(true)
+		end
+	end)
+	b.InputEnded:Connect(function(i)
+		if i.UserInputType == mouse or i.UserInputType == touch then
+			press(false)
+		end
+	end)
 	local detail = new(
 		"CanvasGroup",
 		b,
@@ -773,18 +862,19 @@ local function makeLauncher(w, o)
 	end)
 	b.MouseLeave:Connect(function()
 		hover(false)
+		press(false)
 	end)
 end
 function Window:_paintWindow()
 	if self.dead or not self.w or not self.x then
 		return
 	end
-	local t = smooth(self.progress)
+	local t = math.clamp(self.progress, 0, 1)
 	local s = self.fitScale
 	local iw, ih = self.w * s, (self.mini and 58 or self.h) * s
 	local main, b = self.main, self.reopen
 	local dock = self.canReopen or not self.toggleKey
-	main.Interactable = self.shown and t == 1
+	main.Interactable = self.shown and t >= 0.975
 	main.Active = main.Interactable
 	b.Interactable = not self.shown and t < 0.2 and dock
 	b.Active = b.Interactable
@@ -800,15 +890,19 @@ function Window:_paintWindow()
 		return
 	end
 	local view = self.viewport.AbsoluteSize
-	local spread = smooth(self.spread)
+	local spread = math.clamp(self.spread, -0.025, 1.035)
 	local tileWidth = mix(TILE, math.clamp(view.X - 16, TILE, PILL), spread)
-	local width, height = mix(tileWidth, iw, t), mix(TILE, ih, t)
+	local stretch = math.min(1, math.abs(self.spreadVelocity) / 14)
+	local tileHeight = TILE - 3 * stretch
+	-- Let the sides lead the vertical expansion. Round off the corners in transit.
+	local bow = t * (1 - t)
+	local width, height = mix(tileWidth, iw, t + 0.20 * bow), mix(tileHeight, ih, t)
 	local cx, cy = mix(view.X / 2, self.x + iw / 2, t), mix(12 + TILE / 2, self.y + ih / 2, t)
 	local sizeRatio = math.min(width / iw, height / ih)
 	-- The inexpensive shell does the long travel. Only scale the control tree
 	-- during the final crossfade, with no layout changes or cloned controls.
-	local contentAlpha = smooth((t - 0.225) / 0.75)
-	local shellAlpha = (1 - smooth((t - 0.80) / 0.20)) * mix(1, self.opacity, t)
+	local contentAlpha = smooth((t - 0.17) / 0.83)
+	local shellAlpha = (1 - smooth((t - 0.67) / 0.33)) * mix(1, self.opacity, t)
 	if not dock then
 		shellAlpha *= smooth(t / 0.28)
 	end
@@ -828,20 +922,23 @@ function Window:_paintWindow()
 	b.BackgroundColor3 = islandBlack:Lerp(self.accent.bg, t)
 	b.BackgroundTransparency = 1 - shellAlpha
 	self.shellStroke.Transparency = 1 - shellAlpha * 0.8
-	self.shellCorner.CornerRadius = UDim.new(0, mix(15 + 10 * spread, 13, t))
+	self.shellCorner.CornerRadius = UDim.new(0, mix(15 + 10 * spread, 13, t) + 38 * bow)
 	local details = self.island
 	details.Visible = dock and t < 0.34
 	if details.Visible then
-		details.Size = px(tileWidth, TILE)
+		details.Size = px(tileWidth, tileHeight)
 		details.GroupTransparency = 1 - (1 - smooth(t / 0.34)) * shellAlpha
-		local inset = math.round(8 * spread)
-		self.badge.Position = px(inset, inset)
-		self.badge.Size = px(TILE - 2 * inset, TILE - 2 * inset)
-		self.badgeCorner.CornerRadius = UDim.new(0, 15 - 4 * spread)
-		self.logoScale.Scale = 1.24 - 0.24 * spread
-		self.islandCaption.Size = px(math.max(1, tileWidth - 52), TILE)
-		self.islandCaption.GroupTransparency = 1 - smooth((spread - 0.65) / 0.35)
-		self.islandCaption.Visible = spread > 0.65
+		local phase = math.clamp(spread, 0, 1)
+		local side = math.min(tileWidth, tileHeight, mix(TILE, 34, phase))
+		self.badge.Position = px((tileHeight - side) / 2, (tileHeight - side) / 2)
+		self.badge.Size = px(side, side)
+		self.badgeCorner.CornerRadius = UDim.new(0, 15 - 4 * phase)
+		self.logoScale.Scale = 1.24 - 0.24 * phase + 0.055 * stretch
+		-- Keep text width constant while the surrounding shape contracts.
+		self.islandCaption.Position = px(52 + 8 * (1 - phase), (tileHeight - TILE) / 2)
+		self.islandCaption.Size = px(math.max(1, math.min(PILL, view.X - 16) - 52), TILE)
+		self.islandCaption.GroupTransparency = 1 - smooth((phase - 0.44) / 0.56)
+		self.islandCaption.Visible = phase > 0.44
 	end
 end
 function Window:_stopMotion()
@@ -857,6 +954,7 @@ function Window:_animateWindow()
 	if self.reduced then
 		self:_stopMotion()
 		self.progress = self.shown and 1 or 0
+		self.velocity, self.spreadVelocity = 0, 0
 		self.spread, self.hold, self.hovering, self.intro = 0, 0, false, false
 	end
 	self:_paintWindow()
@@ -867,30 +965,215 @@ function Window:_animateWindow()
 		if self.dead then
 			return
 		end
-		-- Reverse the current motion on rapid toggles instead of scheduling
-		-- competing tweens or delayed visibility changes.
-		local step = math.min(dt, 1 / 18)
-		local settled = false
-		if self.shown then
-			self.progress = math.min(1, self.progress + step / OPEN_TIME)
-			settled = self.progress == 1
-			if settled then
-				self.intro = false
-			end
-		else
-			self.progress = math.max(0, self.progress - step / CLOSE_TIME)
-			local expand = self.hovering or self.hold > 0
-			self.spread = math.clamp(self.spread + (expand and 1 or -1) * step / FOLD_TIME, 0, 1)
-			if self.progress == 0 then
-				self.hold = math.max(0, self.hold - dt)
-				settled = self.hold == 0 and self.spread == (self.hovering and 1 or 0)
-			end
+		local step = math.min(dt, 0.075)
+		local panelDone, islandDone
+		self.progress, self.velocity, panelDone = springStep(
+			self.progress,
+			self.velocity,
+			self.shown and 1 or 0,
+			self.shown and 20 or 24,
+			1,
+			step,
+			0.0012
+		)
+		local goal = (not self.shown and (self.hovering or self.hold > 0)) and 1 or 0
+		self.spread, self.spreadVelocity, islandDone =
+			springStep(self.spread, self.spreadVelocity, goal, 34, 0.78, step, 0.0018)
+		if panelDone and self.shown then
+			self.intro = false
+		end
+		if not self.shown and self.hold > 0 and panelDone then
+			self.hold = math.max(0, self.hold - dt)
 		end
 		self:_paintWindow()
-		if settled then
+		if panelDone and islandDone and self.hold == 0 and (self.shown or self.hovering or goal == 0) then
 			self:_stopMotion()
 		end
 	end)
+end
+
+-- Header and navigation use the same spring driver as expandable controls.
+function Window:_drawerLayout()
+	local active = self.small and self.drawer and not self.mini
+	local function draw(v)
+		self.drawerAmount = v
+		self.sidebar.Position = px(self.small and -176 * (1 - v) or 0, 0)
+		self.sidebar.Visible = not self.mini and (not self.small or v > 0 or active)
+		self.sidebar.Interactable = not self.locked and (not self.small or active)
+		self.shade.Visible = self.small and (v > 0 or active) and not self.mini
+		self.shade.BackgroundTransparency = 1 - 0.54 * v
+	end
+	self:_ease("drawer", self.drawerAmount or 0, active and 1 or 0, 32, draw, not self.small or self.mini)
+end
+function Window:_searchLayout(snap)
+	local eligible = not self.mini and (self.searchEnabled or self.searchOpen)
+	local active = eligible and (self.searchOpen or self.search:IsFocused() or self.search.Text ~= "")
+	local function render(v)
+		v = math.clamp(v, 0, 1)
+		self.findAmount = v
+		local compact = self.small
+		local width = compact and mix(32, self.w - 126, v) or mix(184, math.min(232, self.w - 366), v)
+		local visible = eligible and (not compact or v > 0 or active)
+		local start = compact and not self.mini and 46 or 20
+		local reserve = visible and (width + 92) or ((compact and eligible) and 118 or 82)
+		self.heading.Size = U(1, -(start + reserve), 1, 0)
+		self.heading.Visible = not (compact and visible and v > 0.75)
+		self.heading.TextTransparency = compact and visible and smooth(v / 0.75) or 0
+		self.searchFrame.Visible = visible
+		self.searchFrame.Size = px(width, 32)
+		self.searchFrame.Position = U(1, -80 - width, 0, 13)
+		self.searchButton.Visible = eligible and compact and not visible
+		self.clearSearch.Visible = visible and width > 96 and (compact or self.search.Text ~= "")
+		self.search.TextTransparency = compact and 1 - smooth(v / 0.75) or 0
+		self.findIconScale.Scale = 1 + 0.09 * v
+	end
+	self:_ease("find", self.findAmount or 0, active and 1 or 0, 31, render, snap or not eligible)
+end
+function Window:_showPage(tab, on, direction, instant)
+	local wrap = tab.wrap
+	local start = tab.alpha or 0
+	if on and not wrap.Visible then
+		tab.shift = direction * 26
+	end
+	local oldOffset = tab.shift or 0
+	local endOffset = on and 0 or -direction * 15
+	local goal = on and 1 or 0
+	wrap.ZIndex = on and 3 or 2
+	wrap.Interactable = on
+	tab.page.ScrollingEnabled = on
+	self:_ease(wrap, start, goal, on and 29 or 39, function(v, done)
+		local alpha = math.clamp(v, 0, 1)
+		local phase = if math.abs(goal - start) < 0.0001
+			then 1
+			else math.clamp((alpha - start) / (goal - start), 0, 1)
+		tab.alpha, tab.shift = alpha, mix(oldOffset, endOffset, phase)
+		wrap.Visible = on or not done
+		tab.page.Visible = wrap.Visible
+		wrap.GroupTransparency = 1 - alpha
+		wrap.Position = px(tab.shift, 0)
+	end, instant)
+end
+function Window:_highlight(instant)
+	local i = table.find(self.tabs, self.activeTab)
+	self.marker.Visible = i ~= nil
+	if not i then
+		self:_cancelEffect("indicator")
+		return
+	end
+	local target = (i - 1) * 42 + 1
+	self:_ease("indicator", self.markerY or target, target, 32, function(y)
+		self.markerY = y
+		self.marker.Position = px(10, y)
+	end, instant, 0.9)
+	-- Automatic tab selection from search should not disappear below the fold.
+	local pos = self.nav.CanvasPosition or V(0, 0)
+	local height = self.nav.AbsoluteSize.Y / (self.fitScale or 1)
+	if height > 38 then
+		local y = math.clamp(pos.Y, math.max(0, target + 39 - height), target)
+		if y ~= pos.Y then
+			self.nav.CanvasPosition = V(0, y)
+		end
+	end
+end
+function Window:_activate(target, fromSearch)
+	local old = self.activeTab
+	local change = old ~= target
+	local instant = not old or self.mini or self.progress < 0.95
+	local direction = old and old.button.LayoutOrder > target.button.LayoutOrder and -1 or 1
+	self.activeTab = target
+	if change then
+		self:_cancelKey()
+		self:_stopDrag()
+		self.tip.Visible = false
+		for _, tab in ipairs(self.tabs) do
+			if tab == target or tab == old or tab.wrap.Visible then
+				self:_showPage(tab, tab == target, direction, instant or (tab ~= target and tab ~= old))
+				tab:paint()
+			end
+		end
+		self:_highlight(instant)
+		self:_ease("heading", instant and 1 or 0, 1, 34, function(v)
+			local x = self.small and not self.mini and 46 or 20
+			self.heading.Position = px(x, direction * 7 * (1 - v))
+			self.heading.TextSize = 20 - 1.5 * (1 - v)
+		end, instant)
+	end
+	if not fromSearch then
+		self.drawer = false
+	end
+	self:_fit()
+end
+function Window:_emptyState(missing)
+	if missing == self.noMatches then
+		return
+	end
+	self.noMatches = missing
+	self:_ease("empty", self.emptyAlpha or 0, missing and 1 or 0, 34, function(v, done)
+		self.emptyAlpha = v
+		self.empty.Visible = missing or not done
+		self.empty.TextTransparency = 1 - v
+		self.empty.Position = px(0, 16 + 8 * (1 - v))
+	end, self.progress < 0.95)
+end
+-- Search all tab registries, not just the mounted page. Nothing is cloned or
+-- reparented: matching controls remain editable with their real flags and state.
+function Window:_filter()
+	if self.dead or not self.activeTab or self.filtering then
+		return
+	end
+	self.filtering = true
+	local q = trim(self.search.Text):lower()
+	local was = self.query or ""
+	local changed = q ~= was
+	self.query = q
+	if q ~= "" and was == "" then
+		self.beforeSearch = self.activeTab
+	end
+	local first, total = nil, 0
+	for _, tab in ipairs(self.tabs) do
+		local localQuery = (self.searchAll or tab == self.activeTab) and q or ""
+		if changed and q ~= "" then
+			tab.scrollBeforeSearch = tab.scrollBeforeSearch or tab.page.CanvasPosition or V(0, 0)
+			tab.page.CanvasPosition = V(0, 0)
+		end
+		local animate = changed and tab == self.activeTab and self.progress >= 0.95 and not self.mini
+		local count = tab:_filter(localQuery, localQuery ~= "" and contains(tab.name, localQuery), animate)
+		tab.matches = count
+		local showCount = q ~= "" and self.searchAll
+		tab.countLabel.Visible = showCount
+		tab.countLabel.Text = tostring(count)
+		tab.titleLabel.Size = U(1, showCount and -75 or -45, 1, 0)
+		tab.titleLabel.TextTransparency = showCount and count == 0 and 0.42 or 0
+		if count > 0 and (self.searchAll or tab == self.activeTab) then
+			first = first or tab
+			total += count
+		end
+		if q == "" and tab.scrollBeforeSearch then
+			local pos = tab.scrollBeforeSearch
+			tab.scrollBeforeSearch = nil
+			if pos.Y > 0 then
+				-- Restore after layout, with no pending restore surviving another search.
+				self:_ease(tab.page, 0, 1, 27, function(v)
+					if self.query == "" then
+						tab.page.CanvasPosition = V(0, pos.Y * v)
+					end
+				end)
+			end
+		end
+	end
+	self.matchCount = total
+	if q ~= "" and changed and first and self.activeTab.matches == 0 then
+		self:_activate(first, true)
+	elseif q == "" and self.beforeSearch then
+		local prior = self.beforeSearch
+		self.beforeSearch = nil
+		if self.searchAll and table.find(self.tabs, prior) and prior ~= self.activeTab then
+			self:_activate(prior, true)
+		end
+	end
+	self:_emptyState(q ~= "" and self.activeTab.matches == 0)
+	self:_searchLayout()
+	self.filtering = false
 end
 
 -- One pointer capture and one keyboard dispatcher per window, shared by all tabs.
@@ -967,6 +1250,7 @@ end
 function Window:SetReducedMotion(on)
 	self.reduced = on == true
 	if self.reduced then
+		self:_finishEffects(true)
 		self:_animateWindow()
 	end
 end
@@ -1057,34 +1341,24 @@ function Window:_fit()
 	self.w = math.min(self.width, math.floor(bw / self.fitScale + 0.01))
 	self.h = math.min(self.height, math.floor(bh / self.fitScale + 0.01))
 	self.main.Size = px(self.w, self.mini and 58 or self.h)
+	local wasSmall = self.small
 	self.small = self.w < 568
 	if not self.small or self.mini then
 		self.drawer = false
 	end
 	local edge = self.small and 0 or 176
-	self.sidebar.Visible = not self.mini and (not self.small or self.drawer)
-	self.shade.Visible = self.small and self.drawer and not self.mini
+	self:_drawerLayout()
 	self.header.Position, self.header.Size =
 		px(self.mini and 0 or edge, 0), U(1, self.mini and 0 or -edge, 0, 58)
 	self.menu.Visible = self.small and not self.mini
-	local showSearch = not self.mini and (self.searchOpen or (not self.small and self.searchEnabled))
-	self.searchFrame.Visible = showSearch
-	self.clearSearch.Visible = self.search.Text ~= "" or self.small
-	self.searchButton.Visible = self.small and self.searchEnabled and not showSearch and not self.mini
-	local start = if self.small and not self.mini then 46 else 20
-	self.heading.Position = px(start, 0)
-	self.heading.Visible = not (showSearch and self.small)
+	self.heading.Position = px(self.small and not self.mini and 46 or 20, 0)
 	self.heading.Text = self.mini and self.title.Text
 		or (self.activeTab and self.activeTab.name or self.title.Text)
-	local used = showSearch and 276 or (self.searchButton.Visible and 118 or 82)
-	self.heading.Size = U(1, -(start + used), 1, 0)
-	self.searchFrame.Size = self.small and U(1, -126, 0, 32) or px(184, 32)
-	self.searchFrame.Position = self.small and px(46, 13) or U(1, -264, 0, 13)
+	self:_searchLayout(wasSmall ~= self.small)
 	self.content.Visible = not self.mini
 	self.content.Position, self.content.Size = px(edge, 58), U(1, -edge, 1, -58)
 	local allowed = not self.locked
 	self.content.Interactable = allowed and not self.drawer
-	self.sidebar.Interactable = allowed
 	self.resize.Visible = self.resizable and not self.mini and not self.drawer
 	self.plus.Visible = self.mini
 	self.minus.Visible = not self.mini
@@ -1119,8 +1393,20 @@ function Window:Minimize(state)
 		return
 	end
 	self:_interrupt()
+	local from = self.fold or (self.mini and 1 or 0)
 	self.mini = if state == nil then not self.mini else state == true
-	self:_fit()
+	if not self.mini then
+		self:_fit()
+	end
+	self:_ease("minimize", from, self.mini and 1 or 0, 30, function(amount, done)
+		self.fold = amount
+		if done then
+			self:_fit()
+			return
+		end
+		self.resize.Visible = false
+		self.main.Size = px(self.w, mix(self.h, 58, amount))
+	end, not self.h or self.progress < 1)
 end
 function Window:IsMinimized()
 	return self.mini
@@ -1133,6 +1419,9 @@ function Window:Show()
 		return
 	end
 	self.shown, self.hovering, self.hold = true, false, 0
+	self:_ease("touch", self.pressScale.Scale, 1, 32, function(v)
+		self.pressScale.Scale = v
+	end, nil, 0.74)
 	self:_fit()
 	self:_animateWindow()
 end
@@ -1142,6 +1431,7 @@ function Window:Hide()
 	end
 	self.shown, self.hovering, self.intro = false, false, false
 	self.hold = (self.canReopen or not self.toggleKey) and PILL_TIME or 0
+	self:_finishEffects(true)
 	self:_interrupt()
 	self:_animateWindow()
 end
@@ -1173,34 +1463,27 @@ function Window:Unlock()
 end
 function Window:SetSearch(value)
 	local str = tostring(value or "")
-	if str ~= "" then
-		self.searchOpen = true
-	end
+	self.searchOpen = str ~= ""
 	self.search.Text = str
-	self:_fit()
-	self:_filter()
+	if self.query ~= trim(str):lower() then
+		self:_filter()
+	else
+		self:_searchLayout()
+	end
 end
 function Window:ToggleSearch(state)
-	self.searchOpen = if state == nil then not self.searchOpen else state == true
-	if not self.searchOpen then
+	local desired = if state == nil then not self.searchOpen else state == true
+	if not desired then
 		self.search:ReleaseFocus()
 		self.search.Text = ""
 	end
-	self:_fit()
-	self:_filter()
-	if self.searchOpen then
+	self.searchOpen = desired
+	self:_searchLayout()
+	if desired then
 		self.search:CaptureFocus()
+	else
+		self:_filter()
 	end
-end
-function Window:_filter()
-	local tab = self.activeTab
-	if not tab then
-		return
-	end
-	local q = trim(self.search.Text):lower()
-	self.clearSearch.Visible = q ~= "" or self.small
-	local visible = tab:_filter(q, false)
-	self.empty.Visible = q ~= "" and not visible
 end
 function Window:_keyDown(input, processed)
 	if self.dead then
@@ -1369,8 +1652,14 @@ local function createChrome(w, o)
 	if o.Subtitle then
 		text(w, brand, o.Subtitle, px(46, 30), U(1, -54, 0, 16), 12, "sub")
 	end
-	w.nav = scroller(w, side, "Tabs", px(0, 66), U(1, -1, 1, -76), 4)
-	pad(w.nav, 10, 1, 10, 4)
+	w.nav = scroller(w, side, "Tabs", px(0, 66), U(1, -1, 1, -76))
+	w.marker = frame(w, w.nav, "Selection", px(10, 1), U(1, -20, 0, 38), "selected", 7)
+	w.marker.Visible = false
+	frame(w, w.marker, "Current", px(0, 9), px(3, 20), "accent", 2)
+	w.navList = frame(w, w.nav, "Tab list", px(0, 0), U(1, 0, 0, 0), nil, nil, 2)
+	w.navList.AutomaticSize = Enum.AutomaticSize.Y
+	stack(w.navList, 4)
+	pad(w.navList, 10, 1, 10, 4)
 	w.shade = hit(main, "Dismiss tabs", px(0, 0), full, 8)
 	bg(w, w.shade, black)
 	w.shade.BackgroundTransparency = 0.45
@@ -1395,19 +1684,26 @@ local function createChrome(w, o)
 	end)
 	local searchFrame = frame(w, head, "Find", U(1, -264, 0, 13), px(184, 32), nil, nil, 6)
 	w.searchFrame = searchFrame
-	w.search = field(w, searchFrame, "Search this tab", px(0, 0), full)
+	w.search = field(w, searchFrame, w.searchAll and "Search all tabs" or "Search this tab", px(0, 0), full)
 	w.search:FindFirstChildOfClass("UIPadding").PaddingLeft = UDim.new(0, 32)
 	w.search:FindFirstChildOfClass("UIPadding").PaddingRight = UDim.new(0, 30)
-	local magnifier = icon(w, searchFrame, "search", px(7, 6), "faint")
+	local magnifier = icon(w, searchFrame, "search", px(17, 16), "faint")
 	magnifier.ZIndex = 4
+	magnifier.AnchorPoint = center
+	w.findIconScale = new("UIScale", magnifier)
 	w.clearSearch = tool(w, searchFrame, "close", U(1, -32, 0, 0), function()
 		w:ToggleSearch(false)
 	end)
 	w.clearSearch.Visible = false
+	w.search.Focused:Connect(function()
+		w.searchOpen = true
+		w:_searchLayout()
+	end)
+	w.search.FocusLost:Connect(function()
+		w.searchOpen = w.search.Text ~= ""
+		w:_searchLayout()
+	end)
 	w.search:GetPropertyChangedSignal("Text"):Connect(function()
-		if w.activeTab then
-			w.activeTab.page.CanvasPosition = V(0, 0)
-		end
 		w:_filter()
 	end)
 	local minBtn, minus = tool(w, head, "minus", U(1, -72, 0, 13), function()
@@ -1426,6 +1722,8 @@ local function createChrome(w, o)
 	w.empty =
 		text(w, w.content, "No matching controls", px(0, 16), U(1, 0, 0, 40), 15, "sub", regular, middle)
 	w.empty.Visible = false
+	w.empty.ZIndex = 6
+	w.noMatches = false
 	w.resize = hit(main, "Resize", U(1, -21, 1, -21), px(21, 21), 7)
 	line(w, w.resize, 5, 16, 16, 5, "track")
 	line(w, w.resize, 11, 16, 16, 11, "track")
@@ -1472,6 +1770,8 @@ function Panel:CreateWindow(o)
 	w.centered, w.userScale = true, math.clamp(o.UIScale or 1, 0.55, 2)
 	w.resizable, w.searchEnabled = o.Resizable ~= false, o.SearchButton ~= false
 	w.canReopen = o.ReopenButton ~= false
+	w.searchAll, w.effects, w.query = o.SearchAllTabs ~= false, {}, ""
+	w.velocity, w.spreadVelocity = 0, 0
 	w.mini, w.drawer, w.searchOpen, w.locked, w.loading, w.gated = false, false, false, false, false, false
 	w.reduced, w.blurEnabled = o.ReducedMotion == true, o.MotionBlur == true
 	w.shown, w.intro, w.hovering = true, true, false
@@ -1505,6 +1805,7 @@ function Window:_dispose()
 	end
 	self.dead = true
 	self:_stopMotion()
+	self:_finishEffects(false)
 	self:_stopDrag()
 	self:_releaseKeys()
 	for _, c in ipairs(self.connections) do
@@ -1554,15 +1855,7 @@ function Window:SelectTab(which)
 	if not table.find(self.tabs, target) then
 		return false
 	end
-	self:_cancelKey()
-	self:_stopDrag()
-	self.tip.Visible = false
-	self.activeTab, self.drawer = target, false
-	for _, tab in ipairs(self.tabs) do
-		tab.page.Visible = tab == target
-		tab:paint()
-	end
-	self:_fit()
+	self:_activate(target, false)
 	self:_filter()
 	return true
 end
@@ -1571,11 +1864,16 @@ function Window:RemoveTab(tab)
 	if not i then
 		return
 	end
+	self:_cancelEffect(tab.wrap)
+	self:_cancelEffect(tab.page)
+	tab.dead = true
 	tab:Clear()
 	table.remove(self.tabs, i)
 	tab.button:Destroy()
-	tab.page:Destroy()
-	tab.dead = true
+	tab.wrap:Destroy()
+	if self.beforeSearch == tab then
+		self.beforeSearch = nil
+	end
 	if self.activeTab == tab then
 		self.activeTab = nil
 		self.empty.Visible = false
@@ -1585,6 +1883,7 @@ function Window:RemoveTab(tab)
 			self:_fit()
 		end
 	end
+	self:_highlight(false)
 end
 function Window:CreateTab(name, symbol)
 	if type(name) == "table" then
@@ -1592,11 +1891,16 @@ function Window:CreateTab(name, symbol)
 	end
 	local tab = setmetatable({ name = name or "Tab", window = self, elements = {}, count = 0 }, Tab)
 	tab.root = tab
-	local page = scroller(self, self.content, tab.name, px(0, 0), full, 6)
+	local wrap = new(
+		"CanvasGroup",
+		self.content,
+		{ Name = "Page: " .. tab.name, Size = full, Visible = false, Interactable = false, GroupTransparency = 1 }
+	)
+	local page = scroller(self, wrap, tab.name, px(0, 0), full, 0)
 	page.Visible = false
-	pad(page, 18, 12, 18, 20)
-	tab.page, tab.wrap = page, page
-	local b = hit(self.nav, tab.name, px(0, 0), U(1, 0, 0, 38))
+	pad(page, 18, 12, 18, 14)
+	tab.page, tab.wrap, tab.alpha = page, wrap, 0
+	local b = hit(self.navList, tab.name, px(0, 0), U(1, 0, 0, 38))
 	self.tabIndex = (self.tabIndex or 0) + 1
 	b.LayoutOrder = self.tabIndex
 	corner(b, 7)
@@ -1606,13 +1910,14 @@ function Window:CreateTab(name, symbol)
 	end
 	local glyph = icon(self, b, symbol or "grid", px(10, 9), shade)
 	local label = text(self, b, tab.name, px(39, 0), U(1, -45, 1, 0), 15, shade, semibold)
-	local selected = frame(self, b, "Current", px(0, 9), px(3, 20), "accent", 2)
+	tab.titleLabel = label
+	tab.countLabel = text(self, b, "", U(1, -35, 0, 0), px(24, 38), 13, shade, bold, right)
+	tab.countLabel.Visible = false
 	function tab:paint()
-		local on = self.window.activeTab == self
-		selected.Visible = on
-		bg(self.window, b, on and "selected" or "hover")
-		b.BackgroundTransparency = on and 0 or 1
+		bg(self.window, b, "hover")
+		b.BackgroundTransparency = 1
 		fg(self.window, label, shade)
+		fg(self.window, self.countLabel, shade)
 		for _, obj in ipairs(glyph:GetDescendants()) do
 			local spec = self.window.paints[obj]
 			if spec then
@@ -1625,6 +1930,7 @@ function Window:CreateTab(name, symbol)
 	function tab:SetName(s)
 		self.name, label.Text = s, s
 		self.window:_fit()
+		self.window:_filter()
 	end
 	b.MouseEnter:Connect(function()
 		if self.activeTab ~= tab then
@@ -1653,25 +1959,81 @@ function Window:CreateTab(name, symbol)
 	end
 	return tab
 end
-function Tab:_filter(q, all)
-	local any, section = false, false
+local function rowVisibility(w, e, show, animate)
+	local slot, f = e.slot, e.frame
+	if e.want == show then
+		if not e.visibleState then
+			w:_cancelEffect(slot)
+			f.Visible = false
+			slot.Visible = false
+		end
+		return
+	end
+	e.want = show
+	local function settle()
+		slot.AutomaticSize = Enum.AutomaticSize.Y
+		slot.Size = U(1, 0, 0, 0)
+		slot.ClipsDescendants = false
+		f.Visible = show
+		slot.Visible = show
+		slot.Interactable = show
+	end
+	if not animate or w.reduced or not e.visibleState then
+		w:_cancelEffect(slot)
+		settle()
+		return
+	end
+	local height = f.Size.Y.Offset
+	if f.AutomaticSize == Enum.AutomaticSize.Y or height <= 0 then
+		-- Dynamically measured paragraphs and groups own their content height.
+		w:_cancelEffect(slot)
+		settle()
+		return
+	end
+	local goal = height + e.gap
+	local start = slot.Visible and goal or 0
+	f.Visible = true
+	slot.Visible = true
+	slot.Interactable = show
+	slot.AutomaticSize = Enum.AutomaticSize.None
+	slot.ClipsDescendants = true
+	w:_ease(slot, start, show and goal or 0, 38, function(value, done)
+		if done then
+			settle()
+		else
+			slot.Size = U(1, 0, 0, math.max(0, value))
+		end
+	end)
+end
+function Tab:_filter(q, all, animate)
+	local count, section = 0, false
 	for _, e in ipairs(self.elements) do
-		local match = q == "" or all or contains(e.searchText, q)
+		local match = q == ""
+			or all
+			or contains(e.searchText, q)
+			or (e.choices and contains(e.choices, q))
+			or false
 		if e.api.Type == "Section" then
 			section = match
 		end
 		local show = match or section
+		local hits = 1
 		if e.group then
-			local child = e.group:_filter(q, show)
-			show = show or child
-			e.group:_expand(q ~= "" and show or e.group.open)
-		elseif e.isStatic and q ~= "" then
-			show = false
+			local child = e.group:_filter(q, show, false)
+			show = show or child > 0
+			hits = math.max(1, child)
+			e.group:_expand((q ~= "" and show) or e.group.open, animate and q ~= "" and show)
+		elseif e.isStatic then
+			show = q == ""
+			hits = 0
 		end
-		e.frame.Visible = show and e.visibleState
-		any = any or e.frame.Visible
+		show = show and e.visibleState
+		rowVisibility(self.window, e, show, animate)
+		if show then
+			count += hits
+		end
 	end
-	return any
+	return count
 end
 function Tab:Clear()
 	for _, e in ipairs(table.clone(self.elements)) do
@@ -1724,9 +2086,15 @@ end
 local function entry(tab, kind, o, height, plain)
 	local w = tab.window
 	tab.count += 1
-	local f = frame(w, tab.page, kind, px(0, 0), U(1, 0, 0, height), if plain then nil else "row", 8)
-	f.LayoutOrder = tab.count
+	local gap = tab.parentControl and 5 or 6
+	local slot = frame(w, tab.page, "Row", px(0, 0), U(1, 0, 0, 0))
+	slot.AutomaticSize = Enum.AutomaticSize.Y
+	slot.LayoutOrder = tab.count
+	pad(slot, 0, 0, 0, gap)
+	local f = frame(w, slot, kind, px(0, 0), U(1, 0, 0, height), if plain then nil else "row", 8)
 	local e = {
+		slot = slot,
+		gap = gap,
 		frame = f,
 		visibleState = o.Visible ~= false,
 		isStatic = kind == "Divider" or kind == "Section",
@@ -1743,6 +2111,8 @@ local function entry(tab, kind, o, height, plain)
 	)
 	e.api = a
 	f.Visible = e.visibleState
+	slot.Visible = e.visibleState
+	e.want = e.visibleState
 	table.insert(tab.elements, e)
 	if o.Flag and o.Flag ~= "" then
 		a.Flag = o.Flag
@@ -1800,7 +2170,6 @@ function Control:_track(area, move, finish)
 end
 function Control:SetVisible(show)
 	self.entry.visibleState = show == true
-	self.frame.Visible = self.entry.visibleState
 	self.tab.window:_filter()
 	return self
 end
@@ -1884,10 +2253,16 @@ function Control:Destroy()
 		fn()
 	end
 	remove(self.tab.elements, self.entry)
+	w:_cancelEffect(self.entry.slot)
+	w:_cancelEffect(self.frame)
+	w:_cancelEffect(self)
 	if not w.dead then
 		w.tip.Visible = false
 	end
-	self.frame:Destroy()
+	self.entry.slot:Destroy()
+	if not w.dead and not self.tab.dead and w.query ~= "" then
+		w:_filter()
+	end
 end
 function Control:Get()
 	return clone(self[self.slot])
@@ -1970,6 +2345,25 @@ local function row(tab, kind, o, width, base)
 	a.baseH = h
 	return a, f, w, slot
 end
+function Control:_unfold(inner, open, extra, arrow)
+	local w, f = self.tab.window, self.frame
+	local instant = self.unfolded == nil or self.tab.root ~= w.activeTab or w.progress < 0.95
+	self.unfolded = open
+	inner.Interactable = open
+	local from = f.Size.Y.Offset - self.baseH
+	local target = open and extra or 0
+	w:_ease(f, from, target, 34, function(v, done)
+		inner.Visible = open or not done
+		f.ClipsDescendants = not done
+		f.Size = U(1, 0, 0, self.baseH + math.max(0, v))
+	end, instant)
+	if arrow then
+		w:_ease(self, self.angle or 0, open and 180 or 0, 29, function(v)
+			self.angle = v
+			arrow.Rotation = v
+		end, instant, 0.84)
+	end
+end
 function Tab:CreateCollapsible(name, defaultOpen)
 	local a, f, w = entry(self, "Collapsible", { Name = name }, 0, true)
 	local group = setmetatable(
@@ -1989,15 +2383,38 @@ function Tab:CreateCollapsible(name, defaultOpen)
 	group.page = frame(w, f, "Group", px(0, 0), U(1, 0, 0, 0))
 	group.page.LayoutOrder = 1
 	group.page.AutomaticSize = Enum.AutomaticSize.Y
-	stack(group.page, 5)
+	stack(group.page, 0)
 	pad(group.page, 8, 0, 0, 0)
-	function group:_expand(open)
-		self.page.Visible = open
-		arrow.Rotation = open and 0 or -90
+	function group:_expand(open, animate)
+		if self.expanded == open then
+			return
+		end
+		self.expanded = open
+		local function height()
+			local h = (self.page.AbsoluteSize.Y or 0) / math.max(0.01, w.scale.Scale)
+			if h < 1 then
+				for _, child in ipairs(self.elements) do
+					if child.want then
+						h += child.frame.Size.Y.Offset + child.gap
+					end
+				end
+			end
+			return 6 + h
+		end
+		self.page.Interactable = open
+		self.page.Visible = true
+		w:_ease(f, self.amount or 0, open and 1 or 0, 33, function(t, done)
+			self.amount = t
+			arrow.Rotation = -90 * (1 - t)
+			f.ClipsDescendants = not done
+			f.AutomaticSize = done and Enum.AutomaticSize.Y or Enum.AutomaticSize.None
+			f.Size = U(1, 0, 0, done and 0 or 40 + height() * t)
+			self.page.Visible = open or not done
+		end, not animate or w.progress < 0.95)
 	end
 	function group:SetOpen(open)
 		self.open = open == true
-		self:_expand(self.open)
+		self:_expand(self.open, w.activeTab == self.root and w.query == "")
 		w:_filter()
 	end
 	function group:IsOpen()
@@ -2256,7 +2673,7 @@ local function bar(tab, o, dual, progress)
 		if progress then
 			value.Text = tostring(math.round(r * 100)) .. "%"
 		elseif dual then
-			value.Text = string.format("%g  –  %g", v[1], v[2]) .. (o.Suffix or "")
+			value.Text = string.format("%g  â€“  %g", v[1], v[2]) .. (o.Suffix or "")
 		else
 			value.Text = format(v, o)
 		end
@@ -2352,7 +2769,7 @@ local function numeric(tab, o, stepper)
 			local b = button(
 				w,
 				slot,
-				d < 0 and "−" or "+",
+				d < 0 and "âˆ’" or "+",
 				d < 0 and px(0, 0) or U(1, -32, 0, 0),
 				px(32, 32),
 				"text",
@@ -2531,7 +2948,7 @@ function Tab:CreateKeybind(o)
 		self.Mode = mode
 	end
 	function a.draw()
-		label.Text = w.binding == a and "Press key…" or keyName(a.CurrentKeybind)
+		label.Text = w.binding == a and "Press keyâ€¦" or keyName(a.CurrentKeybind)
 		fg(w, label, w.binding == a and "accentText" or "text")
 	end
 	function a:Set(k, silent)
@@ -2646,16 +3063,13 @@ local function choices(tab, kind, o)
 			or math.max(32, math.min(count, math.max(1, o.MaxVisible or (radio and 8 or 5))) * 35 - 3)
 		list.Size, list.Position = U(1, 0, 0, h), px(0, y)
 		empty.Position, empty.Visible = px(0, y), count == 0
-		inner.Size, inner.Visible = U(1, -24, 0, h + y), opened
-		f.Size = U(1, 0, 0, a.baseH + (opened and h + y + 12 or 0))
-		if arrow then
-			arrow.Rotation = opened and 180 or 0
-		end
+		inner.Size = U(1, -24, 0, h + y)
+		a:_unfold(inner, opened, h + y + 12, arrow)
 	end
 	local function draw(v)
 		if headText then
 			local display = if multi then table.concat(v, ", ") elseif v ~= nil then tostring(v) else ""
-			headText.Text = display ~= "" and display or (o.PlaceholderText or "Select…")
+			headText.Text = display ~= "" and display or (o.PlaceholderText or "Selectâ€¦")
 			fg(w, headText, display ~= "" and "text" or "sub")
 		end
 		for _, item in ipairs(items) do
@@ -2689,6 +3103,14 @@ local function choices(tab, kind, o)
 		end
 		table.clear(items)
 		local n = #options
+		local terms = {}
+		for _, value in ipairs(options) do
+			table.insert(terms, tostring(value))
+		end
+		a.entry.choices = table.concat(terms, " "):lower()
+		if w.query ~= "" then
+			w:_filter()
+		end
 		for i, v in ipairs(options) do
 			local b = hit(
 				list,
@@ -2919,8 +3341,7 @@ function Tab:CreateColorPicker(o)
 	local connection
 	a.slot, a.default = "Color", o.Color or white
 	function a:SetOpen(show)
-		panel.Visible = show == true
-		f.Size = U(1, 0, 0, self.baseH + (panel.Visible and 222 or 0))
+		self:_unfold(panel, show == true, 222)
 	end
 	local function render(silent)
 		a.Color = Color3.fromHSV(h, s, v)
@@ -2978,7 +3399,7 @@ function Tab:CreateColorPicker(o)
 		return true
 	end
 	a:_on(head, function()
-		a:SetOpen(not panel.Visible)
+		a:SetOpen(not a.unfolded)
 	end)
 	a:_on(rainbow, function()
 		a:SetRainbow(not a.Rainbow)
@@ -3019,7 +3440,13 @@ local function overlay(w, title, content)
 	local cover = frame(w, w.main, "Modal", px(0, 0), full, black, nil, 50)
 	cover.BackgroundTransparency = 0.4
 	cover.Active = true
-	local card = frame(w, cover, "Card", pct(0.5, 0.5), U(1, -32, 1, -28), "row", 11)
+	local card = new(
+		"CanvasGroup",
+		cover,
+		{ Name = "Card", Position = pct(0.5, 0.5), Size = U(1, -32, 1, -28), BackgroundTransparency = 0 }
+	)
+	bg(w, card, "row")
+	corner(card, 11)
 	card.AnchorPoint = center
 	outline(w, card)
 	new("UISizeConstraint", card, { MaxSize = V(376, 242) })
@@ -3045,13 +3472,28 @@ function Window:Dialog(cfg)
 	local w, closed = self, false
 	local api = {}
 	self.modal = api
+	local scale = new("UIScale", card)
+	local function transition(v)
+		scale.Scale = 0.93 + 0.07 * v
+		card.GroupTransparency = math.clamp(1 - v, 0, 1)
+		card.Position = U(0.5, 0, 0.5, 12 * (1 - v))
+		cover.BackgroundTransparency = 1 - 0.6 * v
+	end
+	w:_ease(cover, 0, 1, 32, transition, nil, 0.82)
 	function api:Close()
 		if closed then
 			return
 		end
 		closed = true
 		w.modal = nil
-		cover:Destroy()
+		cover.Interactable = false
+		cover.Active = false
+		w:_ease(cover, 1, 0, 43, function(v, done)
+			transition(v)
+			if done then
+				cover:Destroy()
+			end
+		end)
 	end
 	local box
 	if cfg.Input then
@@ -3090,7 +3532,7 @@ function Window:_start(o)
 		text(
 			self,
 			s,
-			o.LoadingSubtitle or "Loading…",
+			o.LoadingSubtitle or "Loadingâ€¦",
 			U(0, 14, 0.5, -10),
 			U(1, -28, 0, 20),
 			14,
@@ -3501,7 +3943,7 @@ function Tab:AddWindowControls()
 		Range = { 0.65, 1.6 },
 		Increment = 0.05,
 		CurrentValue = w.userScale,
-		Suffix = "×",
+		Suffix = "Ã—",
 		Flag = "_PanelScale",
 		Callback = function(v)
 			w:SetUIScale(v)
@@ -3617,7 +4059,7 @@ function Tab:AddConfigControls()
 					end
 					w:Dialog({
 						Title = "Delete profile?",
-						Content = "Remove “" .. n .. "” from this session?",
+						Content = "Remove â€œ" .. n .. "â€ from this session?",
 						Buttons = {
 							{ Name = "Cancel" },
 							{
