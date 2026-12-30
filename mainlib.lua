@@ -1,4 +1,4 @@
--- Panel 3.2 | Roblox client UI
+-- Panel 3.3 | Roblox client UI
 -- Place this ModuleScript in ReplicatedStorage. Require it from a LocalScript.
 -- No external assets, network calls, or UI created on require.
 --[[
@@ -40,7 +40,7 @@ local key = Enum.KeyCode
 local mouse = Enum.UserInputType.MouseButton1
 local touch = Enum.UserInputType.Touch
 local Panel = {
-	Version = "3.2.0",
+	Version = "3.3.0",
 	Font = regular,
 	Flags = {},
 	ConfigFolder = "Panel",
@@ -226,7 +226,7 @@ local function screen(p, name, order)
 		}
 	)
 end
-local function anim(w, object, props, seconds)
+local function anim(w, object, props, seconds, style, direction)
 	if w.reduced or seconds == 0 then
 		for k, v in pairs(props) do
 			object[k] = v
@@ -234,7 +234,11 @@ local function anim(w, object, props, seconds)
 	else
 		Tweens:Create(
 			object,
-			TweenInfo.new(seconds or 0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+			TweenInfo.new(
+				seconds or 0.14,
+				style or Enum.EasingStyle.Quad,
+				direction or Enum.EasingDirection.Out
+			),
 			props
 		):Play()
 	end
@@ -786,8 +790,9 @@ function Window:_ease(id, from, to, rate, draw, snap, damping)
 end
 
 -- Separate spring channels for the panel, the elastic island and the touch response.
-local PILL_TIME = 1.2
-local TILE, PILL = 50, 202
+local PILL_TIME = 1.35
+local TILE, PILL_MIN, PILL_MAX = 46, 172, 280
+local MINI_WIDTH = 300
 local islandBlack = C("090a0c")
 local function smooth(v)
 	v = math.clamp(v, 0, 1)
@@ -838,11 +843,13 @@ local function makeLauncher(w, o)
 	local caption = new(
 		"CanvasGroup",
 		detail,
-		{ Name = "Caption", Size = px(PILL - 52, TILE), Position = px(52, 0), ZIndex = 2 }
+		{ Name = "Caption", Size = px(PILL_MAX - 48, TILE), Position = px(48, 0), ZIndex = 2 }
 	)
 	w.islandCaption = caption
-	w.reopenLabel = text(w, caption, o.Name or "Panel", px(0, 0), U(1, -43, 1, 0), 15, C("f4f4f5"), semibold)
-	icon(w, caption, "down", U(1, -33, 0.5, -10), C("b9bdc4"))
+	local wide = PILL_MAX - 86
+	w.reopenLabel = text(w, caption, o.Name or "Panel", px(0, 6), px(wide, 18), 15, C("f4f4f5"), semibold)
+	text(w, caption, "Tap to open", px(0, 25), px(wide, 14), 12, C("9aa0a8"))
+	w.chevron = icon(w, caption, "down", px(PILL_MIN - 78, TILE / 2 - 10), C("b9bdc4"))
 	b.Activated:Connect(function()
 		if not w.shown then
 			w:Show()
@@ -865,13 +872,37 @@ local function makeLauncher(w, o)
 		press(false)
 	end)
 end
+-- Unscaled size of the window, including any point of the minimize animation.
+function Window:_size()
+	local f = self.fold or 0
+	return mix(self.w, math.min(self.w, MINI_WIDTH), f), mix(self.h, 58, f)
+end
+-- Every part of minimizing is driven by one value, so nothing snaps at the end.
+function Window:_layoutFold()
+	local c = math.clamp(self.fold or 0, 0, 1)
+	local width, height = self:_size()
+	local edge = self.small and 0 or 176
+	local headerX = mix(edge, 0, smooth(c))
+	self.main.Size = px(width, height)
+	self.header.Position, self.header.Size = px(headerX, 0), U(1, -headerX, 0, 58)
+	-- The body keeps its full size while folding, so text never reflows mid-animation.
+	self.content.Visible = c < 1
+	self.content.Position, self.content.Size = px(edge, 58), px(self.w - edge, self.h - 58)
+	self.veil.Visible = c > 0 and c < 1
+	self.veil.BackgroundTransparency = 1 - smooth(c / 0.7)
+	if c > 0 then
+		-- Fade the tab name out, then the window title in.
+		self.heading.TextTransparency = if c < 1 then 1 - smooth(math.abs(c * 2 - 1)) else 0
+	end
+end
 function Window:_paintWindow()
 	if self.dead or not self.w or not self.x then
 		return
 	end
 	local t = math.clamp(self.progress, 0, 1)
 	local s = self.fitScale
-	local iw, ih = self.w * s, (self.mini and 58 or self.h) * s
+	local width0, height0 = self:_size()
+	local iw, ih = width0 * s, height0 * s
 	local main, b = self.main, self.reopen
 	local dock = self.canReopen or not self.toggleKey
 	main.Interactable = self.shown and t >= 0.975
@@ -880,9 +911,10 @@ function Window:_paintWindow()
 	b.Active = b.Interactable
 	b.Selectable = b.Interactable
 	if t == 1 then
-		-- Avoid fractional pixels and leave no invisible input catcher at rest.
-		self.scale.Scale = s
-		main.Position = px(self.x, self.y)
+		-- A small overshoot gives opening its bounce; at rest this is exactly 1.
+		local pop = 1 + math.max(0, self.progress - 1) * 0.5
+		self.scale.Scale = s * pop
+		main.Position = px(self.x - iw * (pop - 1) / 2, self.y - ih * (pop - 1) / 2)
 		main.GroupTransparency = 1 - self.opacity
 		self.windowStroke.Transparency = 0
 		main.Visible = true
@@ -890,19 +922,20 @@ function Window:_paintWindow()
 		return
 	end
 	local view = self.viewport.AbsoluteSize
-	local spread = math.clamp(self.spread, -0.025, 1.035)
-	local tileWidth = mix(TILE, math.clamp(view.X - 16, TILE, PILL), spread)
+	local pill = math.clamp(self.reopenLabel.TextBounds.X + 90, PILL_MIN, PILL_MAX)
+	pill = math.min(pill, math.max(TILE, view.X - 16))
+	local spread = math.clamp(self.spread, -0.04, 1.06)
+	local phase = math.clamp(spread, 0, 1)
+	local tileWidth = mix(TILE, pill, spread)
 	local stretch = math.min(1, math.abs(self.spreadVelocity) / 14)
 	local tileHeight = TILE - 3 * stretch
-	-- Let the sides lead the vertical expansion. Round off the corners in transit.
-	local bow = t * (1 - t)
-	local width, height = mix(tileWidth, iw, t + 0.20 * bow), mix(tileHeight, ih, t)
+	-- Closing folds the height first, then draws the sides into the pill.
+	local width = mix(tileWidth, iw, 1 - (1 - t) ^ 1.5)
+	local height = mix(tileHeight, ih, t ^ 1.25)
 	local cx, cy = mix(view.X / 2, self.x + iw / 2, t), mix(12 + TILE / 2, self.y + ih / 2, t)
 	local sizeRatio = math.min(width / iw, height / ih)
-	-- The inexpensive shell does the long travel. Only scale the control tree
-	-- during the final crossfade, with no layout changes or cloned controls.
-	local contentAlpha = smooth((t - 0.17) / 0.83)
-	local shellAlpha = (1 - smooth((t - 0.67) / 0.33)) * mix(1, self.opacity, t)
+	local contentAlpha = smooth((t - 0.45) / 0.55)
+	local shellAlpha = (1 - smooth((t - 0.8) / 0.2)) * mix(1, self.opacity, t)
 	if not dock then
 		shellAlpha *= smooth(t / 0.28)
 	end
@@ -919,26 +952,26 @@ function Window:_paintWindow()
 	b.Visible = dock or t > 0
 	b.Position = px(cx, cy)
 	b.Size = px(width, height)
-	b.BackgroundColor3 = islandBlack:Lerp(self.accent.bg, t)
+	b.BackgroundColor3 = islandBlack:Lerp(self.accent.bg, smooth((t - 0.2) / 0.6))
 	b.BackgroundTransparency = 1 - shellAlpha
 	self.shellStroke.Transparency = 1 - shellAlpha * 0.8
-	self.shellCorner.CornerRadius = UDim.new(0, mix(15 + 10 * spread, 13, t) + 38 * bow)
+	local resting = mix(15, tileHeight / 2, phase)
+	self.shellCorner.CornerRadius = UDim.new(0, mix(resting, 13, t) + 14 * t * (1 - t))
 	local details = self.island
-	details.Visible = dock and t < 0.34
+	details.Visible = dock and t < 0.3
 	if details.Visible then
 		details.Size = px(tileWidth, tileHeight)
-		details.GroupTransparency = 1 - (1 - smooth(t / 0.34)) * shellAlpha
-		local phase = math.clamp(spread, 0, 1)
+		details.GroupTransparency = 1 - (1 - smooth(t / 0.3)) * shellAlpha
+		-- The square app icon turns into a round badge inside the pill.
 		local side = math.min(tileWidth, tileHeight, mix(TILE, 34, phase))
 		self.badge.Position = px((tileHeight - side) / 2, (tileHeight - side) / 2)
 		self.badge.Size = px(side, side)
-		self.badgeCorner.CornerRadius = UDim.new(0, 15 - 4 * phase)
-		self.logoScale.Scale = 1.24 - 0.24 * phase + 0.055 * stretch
-		-- Keep text width constant while the surrounding shape contracts.
-		self.islandCaption.Position = px(52 + 8 * (1 - phase), (tileHeight - TILE) / 2)
-		self.islandCaption.Size = px(math.max(1, math.min(PILL, view.X - 16) - 52), TILE)
-		self.islandCaption.GroupTransparency = 1 - smooth((phase - 0.44) / 0.56)
-		self.islandCaption.Visible = phase > 0.44
+		self.badgeCorner.CornerRadius = UDim.new(0, mix(15, side / 2, phase))
+		self.logoScale.Scale = 1.2 - 0.25 * phase + 0.055 * stretch
+		self.chevron.Position = px(pill - 78, TILE / 2 - 10)
+		self.islandCaption.Position = px(48 + 14 * (1 - phase), (tileHeight - TILE) / 2)
+		self.islandCaption.GroupTransparency = 1 - smooth((phase - 0.4) / 0.6)
+		self.islandCaption.Visible = phase > 0.4
 	end
 end
 function Window:_stopMotion()
@@ -971,14 +1004,14 @@ function Window:_animateWindow()
 			self.progress,
 			self.velocity,
 			self.shown and 1 or 0,
-			self.shown and 20 or 24,
-			1,
+			self.shown and 18 or 21,
+			self.shown and 0.74 or 1,
 			step,
 			0.0012
 		)
 		local goal = (not self.shown and (self.hovering or self.hold > 0)) and 1 or 0
 		self.spread, self.spreadVelocity, islandDone =
-			springStep(self.spread, self.spreadVelocity, goal, 34, 0.78, step, 0.0018)
+			springStep(self.spread, self.spreadVelocity, goal, 28, 0.7, step, 0.0018)
 		if panelDone and self.shown then
 			self.intro = false
 		end
@@ -997,16 +1030,17 @@ function Window:_drawerLayout()
 	local active = self.small and self.drawer and not self.mini
 	local function draw(v)
 		self.drawerAmount = v
-		self.sidebar.Position = px(self.small and -176 * (1 - v) or 0, 0)
-		self.sidebar.Visible = not self.mini and (not self.small or v > 0 or active)
-		self.sidebar.Interactable = not self.locked and (not self.small or active)
-		self.shade.Visible = self.small and (v > 0 or active) and not self.mini
+		local c = math.clamp(self.fold or 0, 0, 1)
+		self.sidebar.Position = px(self.small and -176 * (1 - v) or -176 * smooth(c), 0)
+		self.sidebar.Visible = c < 1 and (not self.small or v > 0 or active)
+		self.sidebar.Interactable = not self.locked and c < 0.05 and (not self.small or active)
+		self.shade.Visible = self.small and (v > 0 or active) and c == 0
 		self.shade.BackgroundTransparency = 1 - 0.54 * v
 	end
 	self:_ease("drawer", self.drawerAmount or 0, active and 1 or 0, 32, draw, not self.small or self.mini)
 end
 function Window:_searchLayout(snap)
-	local eligible = not self.mini and (self.searchEnabled or self.searchOpen)
+	local eligible = (self.fold or 0) < 0.2 and (self.searchEnabled or self.searchOpen)
 	local active = eligible and (self.searchOpen or self.search:IsFocused() or self.search.Text ~= "")
 	local function render(v)
 		v = math.clamp(v, 0, 1)
@@ -1322,8 +1356,8 @@ end
 function Window:_place(x, y)
 	local view = self.viewport.AbsoluteSize
 	local s = self.fitScale
-	local h = self.mini and 58 or self.h
-	self.x = math.clamp(math.round(x), 0, math.max(0, view.X - self.w * s))
+	local width, h = self:_size()
+	self.x = math.clamp(math.round(x), 0, math.max(0, view.X - width * s))
 	self.y = math.clamp(math.round(y), 0, math.max(0, view.Y - h * s))
 	self:_paintWindow()
 end
@@ -1340,30 +1374,25 @@ function Window:_fit()
 	self.fitScale = math.max(0.01, scale)
 	self.w = math.min(self.width, math.floor(bw / self.fitScale + 0.01))
 	self.h = math.min(self.height, math.floor(bh / self.fitScale + 0.01))
-	self.main.Size = px(self.w, self.mini and 58 or self.h)
 	local wasSmall = self.small
 	self.small = self.w < 568
 	if not self.small or self.mini then
 		self.drawer = false
 	end
-	local edge = self.small and 0 or 176
+	local c = math.clamp(self.fold or 0, 0, 1)
 	self:_drawerLayout()
-	self.header.Position, self.header.Size =
-		px(self.mini and 0 or edge, 0), U(1, self.mini and 0 or -edge, 0, 58)
-	self.menu.Visible = self.small and not self.mini
-	self.heading.Position = px(self.small and not self.mini and 46 or 20, 0)
-	self.heading.Text = self.mini and self.title.Text
-		or (self.activeTab and self.activeTab.name or self.title.Text)
-	self:_searchLayout(wasSmall ~= self.small)
-	self.content.Visible = not self.mini
-	self.content.Position, self.content.Size = px(edge, 58), U(1, -edge, 1, -58)
-	local allowed = not self.locked
-	self.content.Interactable = allowed and not self.drawer
-	self.resize.Visible = self.resizable and not self.mini and not self.drawer
+	self.menu.Visible = self.small and c < 0.5
+	self.heading.Position = px(self.small and mix(46, 20, c) or 20, 0)
+	self.heading.Text = if c > 0.5 or not self.activeTab then self.title.Text else self.activeTab.name
+	self:_searchLayout(wasSmall ~= self.small or c > 0)
+	self:_layoutFold()
+	self.content.Interactable = not self.locked and not self.drawer and c < 0.05
+	self.resize.Visible = self.resizable and c == 0 and not self.mini and not self.drawer
 	self.plus.Visible = self.mini
 	self.minus.Visible = not self.mini
 	if self.centered or not self.x then
-		self:_place((view.X - self.w * scale) / 2, (view.Y - self.h * scale) / 2)
+		local width = self:_size()
+		self:_place((view.X - width * scale) / 2, (view.Y - self.h * scale) / 2)
 	else
 		self:_place(self.x, self.y)
 	end
@@ -1389,24 +1418,34 @@ function Window:SetUIScale(n)
 	self:_fit()
 end
 function Window:Minimize(state)
-	if self.modal or self.gated or self.loading then
+	if self.dead or self.modal or self.gated or self.loading then
+		return
+	end
+	local target = if state == nil then not self.mini else state == true
+	if target == self.mini then
 		return
 	end
 	self:_interrupt()
-	local from = self.fold or (self.mini and 1 or 0)
-	self.mini = if state == nil then not self.mini else state == true
-	if not self.mini then
-		self:_fit()
+	if not self.x then
+		self.mini, self.fold = target, target and 1 or 0
+		return
 	end
-	self:_ease("minimize", from, self.mini and 1 or 0, 30, function(amount, done)
-		self.fold = amount
-		if done then
-			self:_fit()
-			return
+	local from, goal = self.fold or 0, target and 1 or 0
+	local s, view = self.fitScale, self.viewport.AbsoluteSize
+	-- Shrink toward the middle, and slide up if the reopened window would not fit.
+	local middleX = self.x + self:_size() * s / 2
+	local startY = self.y
+	local endY = if target then startY else math.clamp(startY, 0, math.max(0, view.Y - self.h * s))
+	self.mini, self.drawer = target, false
+	self:_ease("minimize", from, goal, 22, function(v)
+		self.fold = v
+		if not self.centered then
+			local phase = if from == goal then 1 else math.clamp((v - from) / (goal - from), 0, 1)
+			self.x = middleX - self:_size() * s / 2
+			self.y = mix(startY, endY, phase)
 		end
-		self.resize.Visible = false
-		self.main.Size = px(self.w, mix(self.h, 58, amount))
-	end, not self.h or self.progress < 1)
+		self:_fit()
+	end, self.progress < 1, 0.82)
 end
 function Window:IsMinimized()
 	return self.mini
@@ -1558,7 +1597,7 @@ function Window:_trail()
 		self.viewport,
 		"Trail",
 		self.main.Position,
-		px(self.w * self.scale.Scale, (self.mini and 58 or self.h) * self.scale.Scale),
+		px(self:_size() * self.scale.Scale, select(2, self:_size()) * self.scale.Scale),
 		"row",
 		13
 	)
@@ -1601,6 +1640,7 @@ function Window:_inputs()
 		if
 			not self.shown
 			or self.progress < 1
+			or self.effects.minimize
 			or not pressed(i)
 			or self.gated
 			or self.modal
@@ -1724,6 +1764,8 @@ local function createChrome(w, o)
 	w.empty.Visible = false
 	w.empty.ZIndex = 6
 	w.noMatches = false
+	w.veil = frame(w, main, "Veil", px(0, 58), U(1, 0, 1, -58), "bg", nil, 12)
+	w.veil.Visible = false
 	w.resize = hit(main, "Resize", U(1, -21, 1, -21), px(21, 21), 7)
 	line(w, w.resize, 5, 16, 16, 5, "track")
 	line(w, w.resize, 11, 16, 16, 11, "track")
@@ -1734,6 +1776,7 @@ local function createChrome(w, o)
 	w.tip.AutomaticSize = Enum.AutomaticSize.Y
 	w.tip.Visible = false
 	outline(w, w.tip)
+	w.tipScale = new("UIScale", w.tip)
 	pad(w.tip, 10, 8)
 	w.tipText = wrap(text(w, w.tip, "", px(0, 0), U(1, 0, 0, 0), 13, "text"))
 	makeLauncher(w, o)
@@ -2069,6 +2112,7 @@ local function tooltip(a, value)
 				return
 			end
 			w.tipText.Text = value
+			w.tipScale.Scale = 1
 			w.tip.Visible = true
 			local v, p = w.viewport.AbsoluteSize, w.viewport.AbsolutePosition
 			local xx, yy = x - p.X + 12, y - p.Y + 18
@@ -2076,6 +2120,8 @@ local function tooltip(a, value)
 				yy = y - p.Y - w.tip.AbsoluteSize.Y - 12
 			end
 			w.tip.Position = px(math.clamp(xx, 4, math.max(4, v.X - 244)), math.max(4, yy))
+			w.tipScale.Scale = 0.8
+			anim(w, w.tipScale, { Scale = 1 }, 0.22, Enum.EasingStyle.Back)
 		end)
 	end)
 	f.MouseLeave:Connect(function()
@@ -2352,11 +2398,12 @@ function Control:_unfold(inner, open, extra, arrow)
 	inner.Interactable = open
 	local from = f.Size.Y.Offset - self.baseH
 	local target = open and extra or 0
-	w:_ease(f, from, target, 34, function(v, done)
+	local bounce = open and 0.82 or 1
+	w:_ease(f, from, target, 30, function(v, done)
 		inner.Visible = open or not done
 		f.ClipsDescendants = not done
 		f.Size = U(1, 0, 0, self.baseH + math.max(0, v))
-	end, instant)
+	end, instant, bounce)
 	if arrow then
 		w:_ease(self, self.angle or 0, open and 180 or 0, 29, function(v)
 			self.angle = v
@@ -2410,7 +2457,7 @@ function Tab:CreateCollapsible(name, defaultOpen)
 			f.AutomaticSize = done and Enum.AutomaticSize.Y or Enum.AutomaticSize.None
 			f.Size = U(1, 0, 0, done and 0 or 40 + height() * t)
 			self.page.Visible = open or not done
-		end, not animate or w.progress < 0.95)
+		end, not animate or w.progress < 0.95, open and 0.84 or 1)
 	end
 	function group:SetOpen(open)
 		self.open = open == true
@@ -2602,7 +2649,7 @@ local function boolean(tab, o, check)
 			dot.Visible = v
 		else
 			bg(w, dot, v and "onAccent" or white)
-			anim(w, dot, { Position = px(v and 21 or 3, 3) }, silent and 0 or 0.15)
+			anim(w, dot, { Position = px(v and 21 or 3, 3) }, silent and 0 or 0.28, Enum.EasingStyle.Back)
 		end
 	end, function(v)
 		return v, type(v) == "boolean"
@@ -2673,7 +2720,7 @@ local function bar(tab, o, dual, progress)
 		if progress then
 			value.Text = tostring(math.round(r * 100)) .. "%"
 		elseif dual then
-			value.Text = string.format("%g  â€“  %g", v[1], v[2]) .. (o.Suffix or "")
+			value.Text = string.format("%g  –  %g", v[1], v[2]) .. (o.Suffix or "")
 		else
 			value.Text = format(v, o)
 		end
@@ -2769,7 +2816,7 @@ local function numeric(tab, o, stepper)
 			local b = button(
 				w,
 				slot,
-				d < 0 and "âˆ’" or "+",
+				d < 0 and "−" or "+",
 				d < 0 and px(0, 0) or U(1, -32, 0, 0),
 				px(32, 32),
 				"text",
@@ -2948,7 +2995,7 @@ function Tab:CreateKeybind(o)
 		self.Mode = mode
 	end
 	function a.draw()
-		label.Text = w.binding == a and "Press keyâ€¦" or keyName(a.CurrentKeybind)
+		label.Text = w.binding == a and "Press key…" or keyName(a.CurrentKeybind)
 		fg(w, label, w.binding == a and "accentText" or "text")
 	end
 	function a:Set(k, silent)
@@ -3038,6 +3085,8 @@ local function choices(tab, kind, o)
 		list = scroller(w, inner, "Options", px(0, 0), U(1, 0, 0, 0), 3)
 		pad(list, 0, 0, 6, 0)
 	end
+	local mark = seg and frame(w, list, "Indicator", px(3, 3), U(0, 0, 1, -6), "accent", 5, 2) or nil
+	local placed = false
 	local empty = text(w, inner, "No options", px(0, 0), U(1, 0, 0, 32), 13, "sub", regular, middle)
 	local function selected(v)
 		if multi then
@@ -3069,12 +3118,21 @@ local function choices(tab, kind, o)
 	local function draw(v)
 		if headText then
 			local display = if multi then table.concat(v, ", ") elseif v ~= nil then tostring(v) else ""
-			headText.Text = display ~= "" and display or (o.PlaceholderText or "Selectâ€¦")
+			headText.Text = display ~= "" and display or (o.PlaceholderText or "Select…")
 			fg(w, headText, display ~= "" and "text" or "sub")
+		end
+		if mark then
+			local index = table.find(options, v)
+			mark.Visible = index ~= nil
+			if index then
+				local goal = { Position = U((index - 1) / #options, 3, 0, 3) }
+				anim(w, mark, goal, placed and 0.32 or 0, Enum.EasingStyle.Back)
+				placed = true
+			end
 		end
 		for _, item in ipairs(items) do
 			local yes = selected(item.v)
-			item.b.BackgroundTransparency = yes and 0 or 1
+			item.b.BackgroundTransparency = (yes and not seg) and 0 or 1
 			bg(w, item.b, seg and "accent" or "selected")
 			fg(w, item.l, yes and (seg and "onAccent" or "accentText") or "sub")
 			if item.tick then
@@ -3103,6 +3161,10 @@ local function choices(tab, kind, o)
 		end
 		table.clear(items)
 		local n = #options
+		if mark then
+			placed = false
+			mark.Size = U(1 / math.max(1, n), -6, 1, -6)
+		end
 		local terms = {}
 		for _, value in ipairs(options) do
 			table.insert(terms, tostring(value))
@@ -3386,731 +3448,4 @@ function Tab:CreateColorPicker(o)
 			end)
 		end
 	end
-	function a:Set(c, silent)
-		if type(c) == "string" then
-			c = parseHex(c)
-		end
-		if typeof(c) ~= "Color3" then
-			return false
-		end
-		self:SetRainbow(false)
-		h, s, v = c:ToHSV()
-		render(silent)
-		return true
-	end
-	a:_on(head, function()
-		a:SetOpen(not a.unfolded)
-	end)
-	a:_on(rainbow, function()
-		a:SetRainbow(not a.Rainbow)
-	end)
-	a:_track(sv, function(x, y)
-		if a.Rainbow then
-			a:SetRainbow(false)
-		end
-		s, v = x, 1 - y
-		render(false)
-	end)
-	a:_track(hue, function(x)
-		if a.Rainbow then
-			a:SetRainbow(false)
-		end
-		h = x
-		render(false)
-	end)
-	box.FocusLost:Connect(function()
-		if not a:_canUse() or not a:Set(box.Text) then
-			box.Text = hex(a.Color)
-		end
-	end)
-	table.insert(a.cleanups, stop)
-	a:SetOpen(false)
-	a:Set(a.default, true)
-	a:SetRainbow(o.Rainbow)
-	colorCodec(a)
-	return a
-end
-
--- Modals use an independent interaction layer, including for the optional
--- client-side key prompt. Validate permissions on the server, not in this UI.
-local function overlay(w, title, content)
-	w:_interrupt()
-	w.drawer = false
-	w:_fit()
-	local cover = frame(w, w.main, "Modal", px(0, 0), full, black, nil, 50)
-	cover.BackgroundTransparency = 0.4
-	cover.Active = true
-	local card = new(
-		"CanvasGroup",
-		cover,
-		{ Name = "Card", Position = pct(0.5, 0.5), Size = U(1, -32, 1, -28), BackgroundTransparency = 0 }
-	)
-	bg(w, card, "row")
-	corner(card, 11)
-	card.AnchorPoint = center
-	outline(w, card)
-	new("UISizeConstraint", card, { MaxSize = V(376, 242) })
-	local body = scroller(w, card, "Message", px(18, 16), U(1, -36, 1, -84), 8)
-	local heading = wrap(text(w, body, title, px(0, 0), U(1, -6, 0, 0), 18, "text", bold))
-	local desc = wrap(text(w, body, content, px(0, 0), U(1, -6, 0, 0), 14, "sub"))
-	heading.LayoutOrder, desc.LayoutOrder = 1, 2
-	local buttons = frame(w, card, "Actions", U(0, 18, 1, -53), U(1, -36, 0, 36))
-	return cover, card, body, buttons
-end
-function Window:Dialog(cfg)
-	if self.dead or self.gated or self.loading then
-		return nil
-	end
-	cfg = cfg or {}
-	if self.modal then
-		self.modal:Close()
-	end
-	if self.mini then
-		self:Minimize(false)
-	end
-	local cover, card, body, buttons = overlay(self, cfg.Title or "Confirm", cfg.Content or "")
-	local w, closed = self, false
-	local api = {}
-	self.modal = api
-	local scale = new("UIScale", card)
-	local function transition(v)
-		scale.Scale = 0.93 + 0.07 * v
-		card.GroupTransparency = math.clamp(1 - v, 0, 1)
-		card.Position = U(0.5, 0, 0.5, 12 * (1 - v))
-		cover.BackgroundTransparency = 1 - 0.6 * v
-	end
-	w:_ease(cover, 0, 1, 32, transition, nil, 0.82)
-	function api:Close()
-		if closed then
-			return
-		end
-		closed = true
-		w.modal = nil
-		cover.Interactable = false
-		cover.Active = false
-		w:_ease(cover, 1, 0, 43, function(v, done)
-			transition(v)
-			if done then
-				cover:Destroy()
-			end
-		end)
-	end
-	local box
-	if cfg.Input then
-		local spec = type(cfg.Input) == "table" and cfg.Input or {}
-		body.Size = U(1, -36, 1, -130)
-		box = field(self, card, spec.PlaceholderText or "Type here", U(0, 18, 1, -99), U(1, -36, 0, 34))
-		box.Text = spec.CurrentValue or ""
-		api.TextBox = box
-	else
-		card:FindFirstChildOfClass("UISizeConstraint").MaxSize = V(376, 186)
-	end
-	local defs = cfg.Buttons or { { Name = "Cancel" }, { Name = "OK", Primary = true, Callback = cfg.Callback } }
-	if #defs == 0 then
-		defs = { { Name = "Close" } }
-	end
-	actions(self, buttons, defs, function(d)
-		if closed then
-			return
-		end
-		local result = box and box.Text
-		api:Close()
-		play("Click")
-		fire(d.Callback, result)
-	end)
-	return api
-end
-function Window:_start(o)
-	local function splash()
-		if not o.LoadingTitle or self.dead then
-			return
-		end
-		self.loading = true
-		local s = frame(self, self.main, "Loading", px(0, 0), full, "bg", nil, 55)
-		s.Active = true
-		text(self, s, o.LoadingTitle, U(0, 14, 0.5, -46), U(1, -28, 0, 30), 21, "text", bold, middle)
-		text(
-			self,
-			s,
-			o.LoadingSubtitle or "Loadingâ€¦",
-			U(0, 14, 0.5, -10),
-			U(1, -28, 0, 20),
-			14,
-			"sub",
-			regular,
-			middle
-		)
-		local track = frame(self, s, "Track", U(0.18, 0, 0.5, 30), U(0.64, 0, 0, 4), "track", 2)
-		local fill = frame(self, track, "Progress", px(0, 0), pct(0, 1), "accent", 2)
-		local duration = math.max(0, o.LoadingDuration or 0.9)
-		anim(self, fill, { Size = full }, duration)
-		task.delay(duration, function()
-			if not self.dead then
-				self.loading = false
-				s:Destroy()
-			end
-		end)
-	end
-	if not o.KeySystem then
-		splash()
-		return
-	end
-	local cfg = o.KeySettings or {}
-	self.gated = true
-	local cover, card, body, buttons =
-		overlay(self, cfg.Title or "Key required", cfg.Note or "Enter your key to continue.")
-	cover.BackgroundTransparency = 0
-	bg(self, cover, "bg")
-	body.Size = U(1, -36, 1, -150)
-	local box = field(self, card, "Key", U(0, 18, 1, -118), U(1, -36, 0, 32))
-	local status = text(self, card, "", U(0, 18, 1, -84), U(1, -36, 0, 23), 13, "bad")
-	local busy = false
-	local function submit()
-		if busy or not self.gated then
-			return
-		end
-		busy = true
-		local value = box.Text
-		local keys = cfg.Keys or cfg.Key or {}
-		local ok
-		if cfg.Validator then
-			local success, result = pcall(cfg.Validator, value)
-			ok = success and result == true
-		else
-			ok = table.find(type(keys) == "table" and keys or { keys }, value) ~= nil
-		end
-		if self.dead then
-			return
-		end
-		busy = false
-		if ok then
-			self.gated = false
-			cover:Destroy()
-			splash()
-			fire(cfg.Callback, value)
-		else
-			status.Text = "That key wasn't accepted."
-			fire(cfg.OnFail, value)
-		end
-	end
-	actions(
-		self,
-		buttons,
-		{ {
-			Name = "Cancel",
-			Callback = function()
-				self:Destroy()
-			end,
-		}, {
-			Name = "Unlock",
-			Primary = true,
-			Callback = submit,
-		} },
-		function(d)
-			d.Callback()
-		end
-	)
-	box.FocusLost:Connect(function(enter)
-		if enter then
-			submit()
-		end
-	end)
-end
-
--- Notifications, floating buttons and watermarks may also be used standalone.
-local function extras(w, gui)
-	if w then
-		w.extras[gui] = true
-	end
-	gui.Destroying:Connect(function()
-		if w then
-			w.extras[gui] = nil
-		end
-	end)
-end
-local notificationIndex = 0
-function Panel:Notify(o)
-	o = o or {}
-	local p = parentOf(o.Parent)
-	local w = o.Window or scope(self.CurrentAccent)
-	local gui = p:FindFirstChild("Panel.Notifications")
-	if not gui then
-		gui = screen(p, "Panel.Notifications", o.DisplayOrder or 100)
-		local holder = frame(w, gui, "Holder", U(1, -14, 1, -14), U(1, -28, 1, -28))
-		holder.AnchorPoint = V(1, 1)
-		new("UISizeConstraint", holder, { MaxSize = V(312, 10000) })
-		local layout = stack(holder, 9)
-		layout.VerticalAlignment = Enum.VerticalAlignment.Bottom
-	end
-	notificationIndex += 1
-	local holder = gui:FindFirstChild("Holder")
-	local card = frame(w, holder, "Toast", px(0, 0), U(1, 0, 0, 0), "row", 9)
-	card.AutomaticSize = Enum.AutomaticSize.Y
-	card.LayoutOrder = notificationIndex
-	pad(card, 14, 12)
-	outline(w, card)
-	stack(card, 7)
-	local header = frame(w, card, "Header", px(0, 0), U(1, 0, 0, 22))
-	frame(w, header, "Status", px(0, 7), px(8, 8), o.Color or "accent", 4)
-	text(
-		w,
-		header,
-		(o.Icon and o.Icon .. "  " or "") .. (o.Title or "Notice"),
-		px(17, 0),
-		U(1, -44, 1, 0),
-		15,
-		"text",
-		bold
-	)
-	local body = wrap(text(w, card, o.Content or "", px(0, 0), U(1, 0, 0, 0), 14, "sub"))
-	body.LayoutOrder = 1
-	body.Visible = body.Text ~= ""
-	local closed = false
-	local function dismiss()
-		if closed then
-			return
-		end
-		closed = true
-		card:Destroy()
-		if holder.Parent and #holder:GetChildren() <= 2 then
-			gui:Destroy()
-		end
-	end
-	tool(w, header, "close", U(1, -25, 0, -5), dismiss)
-	if o.Actions and #o.Actions > 0 then
-		local rowFrame = frame(w, card, "Actions", px(0, 0), U(1, 0, 0, 32))
-		rowFrame.LayoutOrder = 2
-		actions(w, rowFrame, o.Actions, function(d)
-			if not closed then
-				dismiss()
-				fire(d.Callback)
-			end
-		end)
-	end
-	play("Notify")
-	if (o.Duration or 4) > 0 then
-		task.delay(o.Duration or 4, dismiss)
-	end
-	return { Dismiss = dismiss, Destroy = dismiss }
-end
-local function floating(o, watermark)
-	o = o or {}
-	local owner = o.Window
-	local p = parentOf(o.Parent)
-	local name = (watermark and "Panel.Watermark." or "Panel.Button.") .. (o.Name or "Default")
-	local old = p:FindFirstChild(name)
-	if old then
-		old:Destroy()
-	end
-	local gui = screen(p, name, owner and owner.gui.DisplayOrder + 1 or 12)
-	extras(owner, gui)
-	local w = scope(owner and owner.accent or themes[o.Theme] or Panel.CurrentAccent)
-	local layer = frame(w, gui, "Layer", px(0, 0), full)
-	local size = o.Size or 46
-	local object, label, base
-	local conns = {}
-	local function connect(sig, fn)
-		table.insert(conns, sig:Connect(fn))
-	end
-	local stopFPS, unlisten
-	if owner then
-		unlisten = owner:onTheme(function(t)
-			repaint(w, t)
-		end)
-	end
-	base = o.Text or o.Icon or o.Name or (watermark and "Panel" or "UI")
-	if watermark then
-		object = frame(w, layer, "Watermark", o.Position or px(14, 14), px(0, 32), "row", 7)
-		object.Active = true
-		object.AutomaticSize = Enum.AutomaticSize.X
-		outline(w, object)
-		frame(w, object, "Indicator", px(11, 13), px(6, 6), "accent", 3)
-		label = text(w, object, base, px(24, 0), U(0, 0, 1, 0), 13, "text", semibold)
-		label.AutomaticSize = Enum.AutomaticSize.X
-		label.TextTruncate = Enum.TextTruncate.None
-		pad(label, 0, 0, 12, 0)
-		if o.ShowStats ~= false then
-			stopFPS = trackFPS()
-			local elapsed = 0
-			connect(Run.RenderStepped, function(dt)
-				elapsed += dt
-				if elapsed >= 0.5 and object.Visible then
-					elapsed = 0
-					label.Text = string.format(
-						"%s    %d FPS    %d ms    %s",
-						base,
-						Panel._fps,
-						Panel.Util.GetPing(),
-						Panel.Util.FormatTime()
-					)
-				end
-			end)
-		end
-	else
-		object, label =
-			button(w, layer, base, o.Position or U(0, 16, 0.5, -size / 2), px(size, size), "accent", false)
-		object:FindFirstChildOfClass("UICorner").CornerRadius = UDim.new(0.29, 0)
-		label.TextSize = o.TextSize or 15
-	end
-	local dragging, start, origin, moved
-	connect(object.InputBegan, function(input)
-		if pressed(input) then
-			dragging, start, origin, moved = input, point(input), object.Position, false
-		end
-	end)
-	connect(Input.InputChanged, function(input)
-		if dragging and matches(input, dragging) then
-			local d = point(input) - start
-			if d.Magnitude > 6 then
-				moved = true
-			end
-			if moved then
-				local v = layer.AbsoluteSize
-				object.Position = px(
-					math.clamp(
-						origin.X.Scale * v.X + origin.X.Offset + d.X,
-						0,
-						math.max(0, v.X - object.AbsoluteSize.X)
-					),
-					math.clamp(
-						origin.Y.Scale * v.Y + origin.Y.Offset + d.Y,
-						0,
-						math.max(0, v.Y - object.AbsoluteSize.Y)
-					)
-				)
-			end
-		end
-	end)
-	connect(Input.InputEnded, function(input)
-		if dragging == input then
-			dragging = nil
-		end
-	end)
-	if not watermark then
-		connect(object.Activated, function()
-			if moved then
-				return
-			end
-			if o.Callback then
-				fire(o.Callback)
-			elseif owner then
-				owner:Toggle()
-			end
-		end)
-	end
-	gui.Destroying:Connect(function()
-		for _, conn in ipairs(conns) do
-			conn:Disconnect()
-		end
-		if stopFPS then
-			stopFPS()
-		end
-		if unlisten then
-			unlisten()
-		end
-	end)
-	return {
-		SetText = function(_, s)
-			base = s
-			label.Text = s
-		end,
-		SetVisible = function(_, v)
-			object.Visible = v
-		end,
-		SetPosition = function(_, pos)
-			object.Position = pos
-		end,
-		SetTheme = function(_, v)
-			repaint(w, themes[v] or palette(tone(w.accent, v)))
-		end,
-		Destroy = function()
-			gui:Destroy()
-		end,
-	}
-end
-function Panel:CreateFloatingButton(o)
-	return floating(o, false)
-end
-function Panel:CreateWatermark(o)
-	return floating(o, true)
-end
-local function owned(w, o)
-	local copy = table.clone(o or {})
-	copy.Window = w
-	copy.Parent = w.gui.Parent
-	copy.DisplayOrder = w.gui.DisplayOrder + 10
-	return copy
-end
-function Window:Notify(o)
-	return Panel:Notify(owned(self, o))
-end
-function Window:CreateWatermark(o)
-	return Panel:CreateWatermark(owned(self, o))
-end
-function Window:CreateFloatingButton(o)
-	return Panel:CreateFloatingButton(owned(self, o))
-end
-
--- Optional settings builders. Only construct these if your project needs them.
-function Tab:AddThemeControls()
-	local w = self.window
-	self:CreateSection("Appearance")
-	local picker, tint, preset
-	local function custom(color)
-		if preset:Get() ~= "Custom" then
-			preset:Set("Custom", true)
-		end
-		w:SetCustomTheme(color, tint:Get())
-	end
-	local presets = Panel:GetThemeNames()
-	table.insert(presets, "Custom")
-	preset = self:CreateDropdown({
-		Name = "Theme",
-		Options = presets,
-		CurrentOption = w.themeName,
-		Flag = "_PanelTheme",
-		Callback = function(name)
-			if name == "Custom" then
-				custom(picker:Get())
-			else
-				w:SetTheme(name)
-			end
-		end,
-	})
-	tint = self:CreateToggle({
-		Name = "Tint surfaces",
-		CurrentValue = true,
-		Flag = "_PanelTint",
-		Callback = function(on)
-			if w.themeName == "Custom" then
-				w:SetCustomTheme(picker:Get(), on)
-			end
-		end,
-	})
-	picker = self:CreateColorPicker({
-		Name = "Custom accent",
-		Color = w.accent.accent,
-		Flag = "_PanelColor",
-		Callback = custom,
-	})
-	return { Theme = preset, TintBody = tint, Accent = picker }
-end
-function Tab:AddBlurControls()
-	local w = self.window
-	self:CreateSection("Motion")
-	local enabled = self:CreateToggle({
-		Name = "Window trail",
-		CurrentValue = w.blurEnabled,
-		Flag = "_PanelTrail",
-		Callback = function(v)
-			w:SetBlurEnabled(v)
-		end,
-	})
-	local strength = self:CreateSlider({
-		Name = "Trail strength",
-		Range = { 0.4, 2.5 },
-		Increment = 0.05,
-		CurrentValue = w.blurStrength,
-		Flag = "_PanelStrength",
-		Callback = function(v)
-			w:SetBlurStrength(v)
-		end,
-	})
-	local samples = self:CreateSlider({
-		Name = "Trail length",
-		Range = { 1, 12 },
-		CurrentValue = w.blurSamples,
-		Flag = "_PanelLength",
-		Callback = function(v)
-			w:SetBlurSamples(v)
-		end,
-	})
-	return { Enabled = enabled, Strength = strength, Samples = samples }
-end
-function Tab:AddWindowControls()
-	local w = self.window
-	self:CreateSection("Window")
-	self:CreateToggle({
-		Name = "Reduce motion",
-		CurrentValue = w.reduced,
-		Flag = "_PanelReduce",
-		Callback = function(v)
-			w:SetReducedMotion(v)
-		end,
-	})
-	self:CreateSlider({
-		Name = "Scale",
-		Range = { 0.65, 1.6 },
-		Increment = 0.05,
-		CurrentValue = w.userScale,
-		Suffix = "Ã—",
-		Flag = "_PanelScale",
-		Callback = function(v)
-			w:SetUIScale(v)
-		end,
-	})
-	self:CreateSlider({
-		Name = "Opacity",
-		Range = { 0.35, 1 },
-		Increment = 0.05,
-		CurrentValue = w.opacity,
-		Flag = "_PanelOpacity",
-		Callback = function(v)
-			w:SetOpacity(v)
-		end,
-	})
-	self:CreateKeybind({
-		Name = "Window shortcut",
-		CurrentKeybind = w.toggleKey,
-		Flag = "_PanelKey",
-		ChangedCallback = function(k)
-			w:SetToggleKey(k)
-		end,
-	})
-	self:CreateButtonRow({
-		Buttons = {
-			{
-				Name = "Center",
-				Callback = function()
-					w:Center()
-				end,
-			},
-			{
-				Name = "Reset size",
-				Callback = function()
-					w:ResetSize()
-				end,
-			},
-			{
-				Name = "Unload",
-				Color = "bad",
-				Secondary = true,
-				Callback = function()
-					w:Dialog({
-						Title = "Unload window?",
-						Content = "The window will close until you run the script again.",
-						Buttons = {
-							{ Name = "Cancel" },
-							{
-								Name = "Unload",
-								Color = "bad",
-								Callback = function()
-									w:Destroy()
-								end,
-							},
-						},
-					})
-				end,
-			},
-		},
-	})
-end
-function Tab:AddConfigControls()
-	local w = self.window
-	self:CreateSection("Session profiles")
-	local name = self:CreateInput({
-		Name = "New profile",
-		PlaceholderText = "Profile name",
-		MaxLength = 64,
-		ClearButton = true,
-	})
-	local list = self:CreateDropdown({ Name = "Saved profiles", Options = Panel:ListConfigs() })
-	local function status(ok, msg)
-		w:Notify({
-			Title = ok and "Profiles" or "Couldn't update profile",
-			Content = msg,
-			Color = ok and "accent" or "bad",
-		})
-	end
-	self:CreateButtonRow({
-		Buttons = {
-			{
-				Name = "Save",
-				Primary = true,
-				Callback = function()
-					local n = trim(name:Get())
-					if n == "" then
-						n = list:Get() or "Default"
-					end
-					local ok, msg = Panel:SaveConfig(n)
-					status(ok, msg)
-					if ok then
-						list:Refresh(Panel:ListConfigs(), true)
-						list:Set(n, true)
-						name:Set("", true)
-					end
-				end,
-			},
-			{
-				Name = "Load",
-				Callback = function()
-					status(Panel:LoadConfig(list:Get()))
-				end,
-			},
-			{
-				Name = "Delete",
-				Color = "bad",
-				Secondary = true,
-				Callback = function()
-					local n = list:Get()
-					if not n then
-						status(false, "Choose a profile first.")
-						return
-					end
-					w:Dialog({
-						Title = "Delete profile?",
-						Content = "Remove â€œ" .. n .. "â€ from this session?",
-						Buttons = {
-							{ Name = "Cancel" },
-							{
-								Name = "Delete",
-								Color = "bad",
-								Callback = function()
-									status(Panel:DeleteConfig(n))
-									list:Refresh(Panel:ListConfigs(), true)
-								end,
-							},
-						},
-					})
-				end,
-			},
-		},
-	})
-	local json = self:CreateInput({
-		Name = "Profile JSON",
-		PlaceholderText = "Paste or export settings here",
-		MultiLine = true,
-		Height = 90,
-	})
-	self:CreateButtonRow({
-		Buttons = {
-			{
-				Name = "Export",
-				Callback = function()
-					json:Set(Panel:ExportConfig(), true)
-					local box = json.TextBox
-					box:CaptureFocus()
-					box.CursorPosition = #box.Text + 1
-					box.SelectionStart = 1
-				end,
-			},
-			{
-				Name = "Import",
-				Callback = function()
-					local ok, err = Panel:ImportConfig(json:Get())
-					status(ok, err or "Settings imported.")
-				end,
-			},
-		},
-	})
-end
-function Window:BuildSettingsTab(name, symbol)
-	local tab = self:CreateTab(name or "Settings", symbol or "settings")
-	tab:AddThemeControls()
-	tab:AddWindowControls()
-	tab:CreateCollapsible("Motion effects"):AddBlurControls()
-	tab:CreateCollapsible("Profiles"):AddConfigControls()
-	return tab
-end
-
-return Panel
+	fun
